@@ -14,7 +14,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Mutex, OnceLock,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -57,6 +57,16 @@ unsafe extern "system" {
 
 static PENDING_AUTO_START: AtomicBool = AtomicBool::new(false);
 const ELEVATED_TASK_NAME: &str = "RouteIsleElevated";
+
+pub fn is_ui_preview_mode() -> bool {
+    static PREVIEW: OnceLock<bool> = OnceLock::new();
+    *PREVIEW.get_or_init(|| {
+        std::env::var("ROUTEISLE_UI_PREVIEW")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+            || std::env::args().skip(1).any(|arg| arg == "--ui-preview")
+    })
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -201,6 +211,9 @@ fn try_launch_via_scheduled_task(exe_path: &Path, cwd: &Path, auto_start: bool) 
 }
 
 pub fn init_from_args() {
+    if is_ui_preview_mode() {
+        return;
+    }
     let mut args = std::env::args().skip(1);
     let mut wait_pid: Option<u32> = None;
     while let Some(arg) = args.next() {
@@ -246,6 +259,9 @@ pub fn init_from_args() {
 }
 
 pub fn acquire_single_instance_lock() -> bool {
+    if is_ui_preview_mode() {
+        return true;
+    }
     #[cfg(target_os = "windows")]
     {
         const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -277,6 +293,9 @@ pub fn acquire_single_instance_lock() -> bool {
 }
 
 pub fn spawn_wake_listener(app: AppHandle) {
+    if is_ui_preview_mode() {
+        return;
+    }
     #[cfg(target_os = "windows")]
     thread::spawn(move || {
         const INFINITE: u32 = 0xFFFF_FFFF;
@@ -371,6 +390,9 @@ fn stop_proxy_locked(app: &AppHandle, state: &ProxyManager) {
 }
 
 pub fn stop_proxy_internal(app: &AppHandle, state: &ProxyManager) {
+    if is_ui_preview_mode() {
+        return;
+    }
     let _op = state.op_lock.lock().expect("proxy op lock");
     stop_proxy_locked(app, state);
 }
@@ -497,6 +519,9 @@ fn relaunch_elevated(
 }
 
 fn load_rules_sync(app: &AppHandle, state: &ProxyManager) -> RulesPayload {
+    if is_ui_preview_mode() {
+        return RulesPayload::default();
+    }
     let _op = state.op_lock.lock().expect("proxy op lock");
     let mut payload = load_rules_from_disk(app);
     payload.running = ensure_or_adopt_session(state, &payload);
@@ -580,6 +605,9 @@ pub async fn save_rules(
     rules: RulesPayload,
     was_running: Option<bool>,
 ) -> Result<(), String> {
+    if is_ui_preview_mode() {
+        return Ok(());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ProxyManager>();
         save_rules_sync(&app, rules, was_running.unwrap_or(false), &state)
@@ -708,6 +736,9 @@ fn start_proxy_locked(
 
 #[tauri::command]
 pub async fn start_proxy(app: AppHandle, rules: RulesPayload) -> Result<(), String> {
+    if is_ui_preview_mode() {
+        return Err("当前为隔离预览模式，已禁用代理启停，不影响正在运行的正式代理".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ProxyManager>();
         start_proxy_sync(&app, rules, &state)
@@ -718,6 +749,9 @@ pub async fn start_proxy(app: AppHandle, rules: RulesPayload) -> Result<(), Stri
 
 #[tauri::command]
 pub async fn stop_proxy(app: AppHandle) -> Result<(), String> {
+    if is_ui_preview_mode() {
+        return Ok(());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ProxyManager>();
         stop_proxy_internal(&app, &state);
@@ -728,6 +762,9 @@ pub async fn stop_proxy(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn restart_proxy(app: AppHandle) -> Result<(), String> {
+    if is_ui_preview_mode() {
+        return Err("当前为隔离预览模式，已禁用内核重启".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let rules = load_rules_from_disk(&app);
         let state = app.state::<ProxyManager>();
@@ -824,6 +861,9 @@ fn download_geoip_with_curl(tmp_path: &std::path::Path, proxy_url: Option<&str>)
 
 #[tauri::command]
 pub async fn refresh_geoip_db(app: AppHandle) -> Result<GeoIpStatus, String> {
+    if is_ui_preview_mode() {
+        return Err("当前为隔离预览模式，已禁用 GeoIP 数据库更新".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let dir = data_dir(&app);
         fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败：{e}"))?;

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ChevronDown } from '@lucide/vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -15,8 +15,10 @@ const expanded = ref(false)
 const popUp = ref(false)
 const togglingPanel = ref(false)
 const dragging = ref(false)
+const capsuleButtonRef = ref(null)
 let dragOrigin
 let suppressClick = false
+let lastSyncedInsets = null
 
 function measureCapsuleInsets(el) {
   if (!el) return [20, 23, 20, 23]
@@ -27,6 +29,61 @@ function measureCapsuleInsets(el) {
     Math.max(0, innerWidth - bounds.right),
     Math.max(0, innerHeight - bounds.bottom),
   ]
+}
+
+function syncCapsuleInsetsNow(force = false) {
+  if (!isCapsuleWindow || !capsuleButtonRef.value) return
+  const bounds = capsuleButtonRef.value.getBoundingClientRect()
+  if (bounds.width < 20 || bounds.height < 10) return
+  const insets = measureCapsuleInsets(capsuleButtonRef.value)
+  if (!force && lastSyncedInsets && insets.every((value, index) => Math.abs(value - lastSyncedInsets[index]) < 0.5)) {
+    return
+  }
+  lastSyncedInsets = insets
+  invoke('sync_capsule_insets', { insets }).catch(() => {})
+}
+
+if (isCapsuleWindow) {
+  let resizeObserver
+  let dprMediaQuery
+  let unlistenDisplayChanged
+  let unmounted = false
+  const handleResize = () => syncCapsuleInsetsNow(false)
+  const scheduleForceSync = () => {
+    requestAnimationFrame(() => syncCapsuleInsetsNow(true))
+  }
+  const watchDevicePixelRatio = () => {
+    dprMediaQuery?.removeEventListener?.('change', onDprChange)
+    dprMediaQuery = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`)
+    dprMediaQuery.addEventListener?.('change', onDprChange)
+  }
+  const onDprChange = () => {
+    watchDevicePixelRatio()
+    scheduleForceSync()
+  }
+  onMounted(() => {
+    syncCapsuleInsetsNow(true)
+    if (typeof ResizeObserver !== 'undefined' && capsuleButtonRef.value) {
+      resizeObserver = new ResizeObserver(() => syncCapsuleInsetsNow(false))
+      resizeObserver.observe(capsuleButtonRef.value)
+    }
+    window.addEventListener('resize', handleResize)
+    watchDevicePixelRatio()
+    document.fonts?.ready?.then(() => syncCapsuleInsetsNow(true)).catch(() => {})
+    listen('display-changed', scheduleForceSync)
+      .then((unlisten) => {
+        if (unmounted) unlisten()
+        else unlistenDisplayChanged = unlisten
+      })
+      .catch(() => {})
+  })
+  onBeforeUnmount(() => {
+    unmounted = true
+    resizeObserver?.disconnect()
+    dprMediaQuery?.removeEventListener?.('change', onDprChange)
+    window.removeEventListener('resize', handleResize)
+    unlistenDisplayChanged?.()
+  })
 }
 
 function prepareDrag(event) {
@@ -421,7 +478,7 @@ function onLogsCleared() {
 
 <template>
   <main v-if="isCapsuleWindow" class="capsule-stage" :class="{ expanded, 'pop-up': popUp }" :data-theme="activeTheme">
-    <button class="island" :class="{ 'is-dragging': dragging }"
+    <button ref="capsuleButtonRef" class="island" :class="{ 'is-dragging': dragging }"
       @pointerdown="prepareDrag" @pointermove="startDrag" @pointerup="endDrag" @pointercancel="endDrag"
       :aria-expanded="expanded" @click="toggleIsland">
       <span class="capsule-brand">
@@ -512,7 +569,7 @@ button { cursor: pointer; }
 .shell { max-width: 460px; box-sizing: border-box; }
 .capsule-stage { display: grid; place-items: center; width: 100vw; height: 100vh; box-sizing: border-box; }
 .panel-stage { width: 100vw; height: 100vh; padding: 14px; box-sizing: border-box; }
-.panel-stage > .panel { margin-top: 0; }
+.panel-stage > .panel { margin-top: 0; height: min(350px, 100%); max-height: 100%; }
 .desktop-preview [data-theme] { --surface: #242427; }
 .desktop-preview [data-theme="light"] { --surface: #fafafa; }
 .island { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 10px; box-sizing: border-box; min-width: 214px; height: 30px; margin: 0 auto; padding: 0 11px; border: 1px solid var(--edge); border-radius: 999px; color: inherit; background: var(--capsule-surface); backdrop-filter: blur(24px) saturate(180%); box-shadow: var(--island-shadow); transition: padding .2s, transform .2s, background-color .18s ease, box-shadow .18s ease; }

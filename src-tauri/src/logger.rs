@@ -1,4 +1,4 @@
-use crate::models::data_dir;
+use crate::{models::data_dir, proxy::is_ui_preview_mode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -107,7 +107,7 @@ pub async fn append_connection_logs(
     app: AppHandle,
     entries: Vec<ConnectionLogEntry>,
 ) -> Result<(), String> {
-    if entries.is_empty() {
+    if is_ui_preview_mode() || entries.is_empty() {
         return Ok(());
     }
     tauri::async_runtime::spawn_blocking(move || {
@@ -150,6 +150,9 @@ pub async fn append_connection_logs(
 
 #[tauri::command]
 pub async fn append_session_log(app: AppHandle, session: SessionLogEntry) -> Result<(), String> {
+    if is_ui_preview_mode() {
+        return Ok(());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = LOG_WRITE_LOCK.lock().expect("log write lock");
         let dir = logs_dir(&app)?;
@@ -183,6 +186,9 @@ pub async fn append_session_log(app: AppHandle, session: SessionLogEntry) -> Res
 
 #[tauri::command]
 pub async fn load_session_logs(app: AppHandle) -> Result<Vec<SessionLogEntry>, String> {
+    if is_ui_preview_mode() {
+        return Ok(Vec::new());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = LOG_WRITE_LOCK.lock().expect("log write lock");
         let file_path = data_dir(&app).join("logs").join("sessions.jsonl");
@@ -239,6 +245,12 @@ fn collect_log_stats(dir: &PathBuf) -> LogStats {
 
 #[tauri::command]
 pub async fn get_log_stats(app: AppHandle) -> Result<LogStats, String> {
+    if is_ui_preview_mode() {
+        return Ok(LogStats {
+            file_count: 0,
+            total_bytes: 0,
+        });
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = LOG_WRITE_LOCK.lock().expect("log write lock");
         let dir = data_dir(&app).join("logs");
@@ -250,6 +262,12 @@ pub async fn get_log_stats(app: AppHandle) -> Result<LogStats, String> {
 
 #[tauri::command]
 pub async fn clear_logs(app: AppHandle) -> Result<LogStats, String> {
+    if is_ui_preview_mode() {
+        return Ok(LogStats {
+            file_count: 0,
+            total_bytes: 0,
+        });
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = LOG_WRITE_LOCK.lock().expect("log write lock");
         let dir = data_dir(&app).join("logs");

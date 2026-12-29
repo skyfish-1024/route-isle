@@ -1,6 +1,6 @@
 use crate::{
-    proxy::{stop_proxy_internal, ProxyManager},
-    window::{toggle_panel_visibility, IslandPosition, PanelVisibilityEvent},
+    proxy::{is_ui_preview_mode, stop_proxy_internal, ProxyManager},
+    window::{reconcile_windows_for_display, toggle_panel_visibility, IslandPosition, PanelVisibilityEvent},
 };
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -11,6 +11,7 @@ use tauri::{
 fn show_capsule(app: &AppHandle) {
     if let Some(capsule) = app.get_webview_window("main") {
         let _ = capsule.show();
+        reconcile_windows_for_display(app, None, false);
         let _ = capsule.set_focus();
     }
 }
@@ -38,17 +39,37 @@ fn hide_all_windows(app: &AppHandle) {
 }
 
 pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {
+    let preview = is_ui_preview_mode();
     let toggle_island = MenuItem::with_id(
         app,
         "toggle_island",
-        "显示 / 隐藏分流岛",
+        if preview {
+            "显示 / 隐藏预览胶囊"
+        } else {
+            "显示 / 隐藏分流岛"
+        },
         true,
         None::<&str>,
     )?;
-    let toggle_panel =
-        MenuItem::with_id(app, "toggle_panel", "展开 / 收起面板", true, None::<&str>)?;
+    let toggle_panel = MenuItem::with_id(
+        app,
+        "toggle_panel",
+        if preview {
+            "展开 / 收起预览面板"
+        } else {
+            "展开 / 收起面板"
+        },
+        true,
+        None::<&str>,
+    )?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "退出分流岛", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        "quit",
+        if preview { "退出预览" } else { "退出分流岛" },
+        true,
+        None::<&str>,
+    )?;
 
     let menu = Menu::with_items(app, &[&toggle_island, &toggle_panel, &sep, &quit_item])?;
 
@@ -57,10 +78,14 @@ pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {
         .cloned()
         .unwrap_or_else(|| tauri::include_image!("icons/icon.png"));
 
-    TrayIconBuilder::with_id("main-tray")
+    TrayIconBuilder::with_id(if preview { "preview-tray" } else { "main-tray" })
         .icon(icon)
         .menu(&menu)
-        .tooltip("分流岛 · RouteIsle")
+        .tooltip(if preview {
+            "分流岛 · 预览模式"
+        } else {
+            "分流岛 · RouteIsle"
+        })
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "toggle_island" => {
