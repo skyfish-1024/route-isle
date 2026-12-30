@@ -134,7 +134,9 @@ export function subscribeMihomoTraffic({
 
       const metaHost = conn.metadata?.host || ''
       const sniffHost = conn.metadata?.sniffHost || ''
-      const isInternal = conn.rule === 'ProcessName' || (!conn.rule && metaHost === 'dns.google')
+      const isInternal =
+        (conn.rule === 'ProcessName' && !lookup.isUserProcessRule(conn.rulePayload || conn.metadata?.process || '')) ||
+        (!conn.rule && metaHost === 'dns.google')
 
       if (isInternal) {
         internalDeltaUp += du
@@ -147,7 +149,13 @@ export function subscribeMihomoTraffic({
       const outboundHint = Array.isArray(conn.chains) && conn.chains.length ? conn.chains[0] : ''
       const payloadStr = conn.rule === 'Match'
         ? ''
-        : (conn.rulePayload || sniffHost || metaHost)
+        : (
+            conn.rulePayload ||
+            (conn.rule === 'DstPort' ? String(conn.metadata?.destinationPort || '') : '') ||
+            (conn.rule === 'IPCIDR' || conn.rule === 'IPCIDR6' ? (conn.metadata?.destinationIP || '') : '') ||
+            sniffHost ||
+            metaHost
+          )
       const { ruleId, ruleName, exitId, exitName } = lookup.resolve(payloadStr, outboundHint, conn.rule)
 
       if (firstSeed) {

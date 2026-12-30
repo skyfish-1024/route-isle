@@ -13,11 +13,3 @@ export function formatBytes(bytes) {
 export function domainsOf(text = '') {
   return text.split(/[\s,]+/).filter(Boolean)
 }
-
-export function isOnDate(timestamp, date) {
-  if (!date) return true
-  const start = new Date(date + 'T00:00:00')
-  const end = new Date(start)
-  end.setDate(end.getDate() + 1)
-  return timestamp >= start.getTime() && timestamp < end.getTime()
-}

@@ -1,9 +1,13 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { Check, Copy, Plus } from '@lucide/vue'
 import { formatBytes } from './traffic'
 import { exitNameFor } from './services/routeMatcher'
 import PanelDatePicker from './PanelDatePicker.vue'
 import PanelSelect from './PanelSelect.vue'
+
+const desktop = isTauri()
 
 const props = defineProps({
   traffic: { type: Object, required: true },
@@ -11,6 +15,8 @@ const props = defineProps({
   rules: { type: Object, default: () => ({ groups: [], upstreams: [] }) },
   theme: { type: String, required: true },
 })
+
+const emit = defineEmits(['quick-add-rule'])
 
 const subView = ref('trend')
 const trendRange = ref('7d')
@@ -21,8 +27,13 @@ const trendRangeOptions = [
 ]
 
 const logSession = ref(null)
+const diskLogs = ref(null)
+const diskLogsLoading = ref(false)
+let logFetchSeq = 0
 const logsPaused = ref(false)
 const pausedLogsSnapshot = ref([])
+const copiedHostKey = ref('')
+let copiedTimer = null
 const logQuery = ref('')
 const logExit = ref('all')
 const logResult = ref('all')
@@ -253,12 +264,14 @@ function inspectTrend(event) {
   hoverIndex.value = index
 }
 
+const isViewingDiskLogs = computed(() => diskLogs.value !== null)
 const logs = computed(() => {
+  if (diskLogs.value !== null) return diskLogs.value
   if (logSession.value) return logSession.value.logs || []
   return logsPaused.value ? pausedLogsSnapshot.value : props.traffic.logs
 })
 const pausedPendingCount = computed(() => {
-  if (!logsPaused.value || logSession.value) return 0
+  if (!logsPaused.value || logSession.value || isViewingDiskLogs.value) return 0
   const lastSnapId = pausedLogsSnapshot.value.at(-1)?.id || 0
   let added = 0
   const snapCountById = new Map(pausedLogsSnapshot.value.map(item => [item.id, item.count || 1]))
@@ -275,8 +288,35 @@ watch([() => props.traffic, () => props.traffic.logs], () => {
   logsPaused.value = false
   pausedLogsSnapshot.value = []
 })
+async function fetchDiskLogs(params) {
+  if (!desktop) return
+  const seq = ++logFetchSeq
+  diskLogsLoading.value = true
+  try {
+    const items = await invoke('load_connection_logs', params)
+    if (seq !== logFetchSeq) return
+    diskLogs.value = Array.isArray(items) ? items : []
+  } catch {
+    if (seq !== logFetchSeq) return
+    diskLogs.value = []
+  } finally {
+    if (seq === logFetchSeq) diskLogsLoading.value = false
+  }
+}
+watch(logDate, (nextDate) => {
+  if (subView.value !== 'logs' || logSession.value) return
+  if (nextDate && desktop) {
+    logsPaused.value = false
+    pausedLogsSnapshot.value = []
+    fetchDiskLogs({ date: nextDate, limit: 400 })
+  } else {
+    logFetchSeq += 1
+    diskLogs.value = null
+    diskLogsLoading.value = false
+  }
+})
 function toggleLogsPause() {
-  if (logSession.value) return
+  if (logSession.value || isViewingDiskLogs.value) return
   if (!logsPaused.value) {
     pausedLogsSnapshot.value = props.traffic.logs.map(item => ({ ...item }))
     logsPaused.value = true
@@ -284,6 +324,18 @@ function toggleLogsPause() {
     logsPaused.value = false
     pausedLogsSnapshot.value = []
   }
+}
+onBeforeUnmount(() => {
+  if (copiedTimer) clearTimeout(copiedTimer)
+})
+async function copyLogHost(host, key) {
+  if (!host) return
+  try {
+    await navigator.clipboard.writeText(host)
+    copiedHostKey.value = key
+    if (copiedTimer) clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => { copiedHostKey.value = '' }, 1200)
+  } catch {}
 }
 const exitOptions = computed(() => [
   { id: 'all', name: '出口' },
@@ -306,14 +358,25 @@ const filteredLogs = computed(() => {
 })
 
 function openLogs(session = null) {
+  logFetchSeq += 1
   logSession.value = session
+  diskLogs.value = null
+  diskLogsLoading.value = false
   logsPaused.value = false
   pausedLogsSnapshot.value = []
   logQuery.value = ''
+  logDate.value = ''
   logExit.value = 'all'
   logResult.value = 'all'
   hoverIndex.value = null
   subView.value = 'logs'
+  if (session && desktop && (!session.logs || !session.logs.length)) {
+    fetchDiskLogs({
+      startMs: session.startedAt,
+      endMs: session.endedAt || Date.now(),
+      limit: 400,
+    })
+  }
 }
 
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
@@ -400,12 +463,14 @@ const sampleTimeFormat = new Intl.DateTimeFormat('zh-CN', {
 
     <template v-else>
       <div class="log-heading">
-        <span>{{ logSession ? dateFormat.format(logSession.startedAt) + ' 的日志' : '当前运行日志' }}</span>
+        <span>
+          {{ logSession ? dateFormat.format(logSession.startedAt) + ' 的日志' : (logDate ? `${logDate.replace(/-/g, '/')} 的归档日志` : '当前运行日志') }}
+        </span>
         <div class="log-heading-right">
-          <button v-if="!logSession" type="button" class="log-pause-btn" :class="{ paused: logsPaused }" @click="toggleLogsPause">
+          <button v-if="!logSession && !isViewingDiskLogs" type="button" class="log-pause-btn" :class="{ paused: logsPaused }" @click="toggleLogsPause">
             {{ logsPaused ? (pausedPendingCount > 0 ? `继续 (+${pausedPendingCount})` : '继续滚动') : '暂停刷屏' }}
           </button>
-          <span>{{ filteredLogs.length }} / {{ logs.length }} 条</span>
+          <span>{{ diskLogsLoading ? '加载中...' : `${filteredLogs.length} / ${logs.length} 条` }}</span>
         </div>
       </div>
       <div class="traffic-scroll history-list" role="region" aria-label="代理日志" tabindex="0">
@@ -415,11 +480,25 @@ const sampleTimeFormat = new Intl.DateTimeFormat('zh-CN', {
               <strong :title="log.host">{{ log.host }}</strong>
               <em v-if="log.count > 1" class="log-count" :title="`短时间内合并 ${log.count} 次相同连接`">×{{ log.count }}</em>
             </span>
-            <span :class="{ failed: log.failed }">{{ log.failed ? log.reason : '成功' }}</span>
+            <span class="log-status-wrap">
+              <span class="log-quick-ops">
+                <button type="button" class="log-op-btn" :title="copiedHostKey === `${log.timestamp}-${index}` ? '已复制' : '复制域名/地址'"
+                  @click="copyLogHost(log.host, `${log.timestamp}-${index}`)">
+                  <Check v-if="copiedHostKey === `${log.timestamp}-${index}`" :size="11" />
+                  <Copy v-else :size="11" />
+                </button>
+                <button type="button" class="log-op-btn" title="快速加入分流规则" @click="emit('quick-add-rule', log.host)">
+                  <Plus :size="12" />
+                </button>
+              </span>
+              <span :class="{ failed: log.failed }">{{ log.failed ? log.reason : '成功' }}</span>
+            </span>
           </div>
           <div><span>{{ log.rule }} → {{ log.exit }}</span><time>{{ sampleTimeFormat.format(log.timestamp) }}</time></div>
         </article>
-        <p v-if="!filteredLogs.length" class="traffic-empty">{{ logs.length ? '没有符合筛选条件的日志。' : '没有连接日志。' }}</p>
+        <p v-if="!filteredLogs.length" class="traffic-empty">
+          {{ diskLogsLoading ? '正在读取历史日志...' : (logs.length ? '没有符合筛选条件的日志。' : '没有连接日志。') }}
+        </p>
       </div>
     </template>
   </section>
@@ -475,6 +554,11 @@ const sampleTimeFormat = new Intl.DateTimeFormat('zh-CN', {
 .log-pause-btn:hover { color: var(--foreground); }
 .log-pause-btn.paused { background: color-mix(in srgb, var(--accent) 18%, var(--hover)); color: var(--accent); }
 .log-host-wrap { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.log-status-wrap { display: inline-flex; align-items: center; gap: 5px; flex: none; }
+.log-quick-ops { display: inline-flex; align-items: center; gap: 2px; opacity: 0; transition: opacity .14s ease; }
+.log-entry:hover .log-quick-ops, .log-entry:focus-within .log-quick-ops { opacity: 1; }
+.log-op-btn { display: grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--muted); cursor: pointer; }
+.log-op-btn:hover { background: color-mix(in srgb, var(--accent) 16%, var(--hover)); color: var(--accent); }
 .log-count { flex: none; padding: 0 5px; border-radius: 999px; background: var(--hover); color: var(--muted); font-style: normal; font-size: 10px; font-variant-numeric: tabular-nums; line-height: 1.45; }
 .history-filters { display: grid; grid-template-columns: 94px minmax(62px, 1fr) minmax(62px, 1fr); gap: 4px; flex: 0 1 236px; margin-left: auto; align-items: center; }
 .trend-filters { grid-template-columns: 78px minmax(62px, 1fr) minmax(62px, 1fr); flex: 0 1 224px; }

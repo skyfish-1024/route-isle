@@ -700,6 +700,13 @@ pub fn hide_panel(app: AppHandle, saved: State<'_, IslandPosition>) -> Result<()
     Ok(())
 }
 
+#[tauri::command]
+pub fn close_panel(app: AppHandle) {
+    if !is_panel_blur_locked(&app) {
+        collapse_panel(&app, false);
+    }
+}
+
 pub fn emit_capsule_visibility(app: &AppHandle, visible: bool) {
     let _ = app.emit_to("panel", "capsule-visibility", visible);
     if visible {

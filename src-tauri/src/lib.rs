@@ -1,14 +1,15 @@
 pub mod config;
 pub mod logger;
 pub mod models;
+pub mod net_win;
 pub mod proxy;
 pub mod sysproxy;
 pub mod tray;
 pub mod window;
 
 use logger::{
-    append_connection_logs, append_session_log, clear_logs, get_log_stats, load_session_logs,
-    open_logs_dir,
+    append_connection_logs, append_session_log, clear_logs, get_log_stats, load_connection_logs,
+    load_session_logs, open_logs_dir,
 };
 
 use proxy::{
@@ -18,7 +19,7 @@ use proxy::{
 use tauri::{Emitter, Manager, PhysicalPosition, WindowEvent};
 use std::{thread, time::Duration};
 use window::{
-    collapse_panel, drag_island, ensure_window_size, get_window_state, hide_panel,
+    close_panel, collapse_panel, drag_island, ensure_window_size, get_window_state, hide_panel,
     is_panel_blur_locked, position_panel_near_capsule, schedule_display_reconcile,
     set_panel_blur_lock, spawn_capsule_hit_test_monitor, sync_capsule_insets, sync_capsule_state,
     toggle_panel, IslandPosition, PanelVisibilityEvent, CAPSULE_WIN_H, CAPSULE_WIN_W,
@@ -133,6 +134,7 @@ pub fn run() {
             drag_island,
             sync_capsule_insets,
             toggle_panel,
+            close_panel,
             hide_panel,
             sync_capsule_state,
             get_window_state,
@@ -148,6 +150,7 @@ pub fn run() {
             refresh_geoip_db,
             append_connection_logs,
             append_session_log,
+            load_connection_logs,
             load_session_logs,
             get_log_stats,
             clear_logs,

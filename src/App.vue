@@ -1,10 +1,11 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { ChevronDown } from '@lucide/vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import CapsulePill from './CapsulePill.vue'
 import RulePanel from './RulePanel.vue'
-import { createTraffic, formatBytes, simulateTraffic, subscribeMihomoTraffic } from './traffic'
+import { createTraffic, simulateTraffic, subscribeMihomoTraffic } from './traffic'
+import { DEFAULT_CN_DNS, DEFAULT_OVERSEAS_DNS } from './utils/ruleTokens'
 
 const desktop = isTauri()
 const isPanelWindow = desktop && new URLSearchParams(location.search).get('window') === 'panel'
@@ -15,10 +16,35 @@ const expanded = ref(false)
 const popUp = ref(false)
 const togglingPanel = ref(false)
 const dragging = ref(false)
-const capsuleButtonRef = ref(null)
+const capsulePillRef = ref(null)
+const toast = ref(null)
+let toastTimer = null
 let dragOrigin
 let suppressClick = false
 let lastSyncedInsets = null
+
+function showToast(message, tone = 'error') {
+  const text = String(message || '').trim()
+  if (!text) return
+  toast.value = { message: text, tone }
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => {
+    toast.value = null
+    toastTimer = null
+  }, tone === 'info' ? 2800 : 4500)
+}
+
+function dismissToast() {
+  if (toastTimer) {
+    clearTimeout(toastTimer)
+    toastTimer = null
+  }
+  toast.value = null
+}
+
+onBeforeUnmount(() => {
+  dismissToast()
+})
 
 function measureCapsuleInsets(el) {
   if (!el) return [20, 23, 20, 23]
@@ -32,10 +58,11 @@ function measureCapsuleInsets(el) {
 }
 
 function syncCapsuleInsetsNow(force = false) {
-  if (!isCapsuleWindow || !capsuleButtonRef.value) return
-  const bounds = capsuleButtonRef.value.getBoundingClientRect()
+  const el = capsulePillRef.value?.el
+  if (!isCapsuleWindow || !el) return
+  const bounds = el.getBoundingClientRect()
   if (bounds.width < 20 || bounds.height < 10) return
-  const insets = measureCapsuleInsets(capsuleButtonRef.value)
+  const insets = measureCapsuleInsets(el)
   if (!force && lastSyncedInsets && insets.every((value, index) => Math.abs(value - lastSyncedInsets[index]) < 0.5)) {
     return
   }
@@ -63,9 +90,10 @@ if (isCapsuleWindow) {
   }
   onMounted(() => {
     syncCapsuleInsetsNow(true)
-    if (typeof ResizeObserver !== 'undefined' && capsuleButtonRef.value) {
+    const el = capsulePillRef.value?.el
+    if (typeof ResizeObserver !== 'undefined' && el) {
       resizeObserver = new ResizeObserver(() => syncCapsuleInsetsNow(false))
-      resizeObserver.observe(capsuleButtonRef.value)
+      resizeObserver.observe(el)
     }
     window.addEventListener('resize', handleResize)
     watchDevicePixelRatio()
@@ -139,6 +167,12 @@ function onPanelHidden() {
     invoke('hide_panel').catch(error => {
       console.error('Unable to hide panel window', error)
     })
+  }
+}
+
+function onPanelStageBackdrop() {
+  if (isPanelWindow && expanded.value) {
+    invoke('close_panel').catch(() => {})
   }
 }
 
@@ -229,23 +263,19 @@ function setThemeMode(value) {
 }
 
 const rules = reactive({
-  groups: [
-    { id: 'system', name: '内网服务', domains: 'intranet.example.com\nlocalhost\n*.localhost\nlocalhost.*', target: 'system', enabled: true },
-    { id: 'direct', name: 'WLAN 直连', domains: '*.direct.example.com\n*.ippure.com\nipv6.icanhazip.com\napi.ipify.org', target: 'wlan', enabled: true },
-    {
-      id: 'video',
-      name: '国内视频',
-      domains: '*.bilibili.com\n*.bilivideo.com\n*.bilivideo.cn\n*.hdslb.com\n*.biliapi.net\n*.biliapi.com\n*.acgvideo.com\n*.szbdyd.com\n*.iqiyi.com\n*.iqiyipic.com\n*.qy.net\n*.qiyipic.com\n*.71.am\nv.qq.com\n*.video.qq.com\n*.gtimg.com\n*.gtimg.cn\n*.qpic.cn\n*.smtcdns.com\n*.smtcdns.net\n*.youku.com\n*.ykimg.com\n*.tudou.com\n*.cibntv.net\n*.douyin.com\n*.douyinvod.com\n*.douyinpic.com\n*.ixigua.com\n*.bytevcloudcdn.com\n*.pstatp.com\n*.kuaishou.com\n*.kwai.com\n*.yximgs.com\n*.mgtv.com\n*.hunantv.com\n*.hitv.com\n*.yangshipin.cn\n*.cctv.com\n*.cctvpic.com\n*.miguvideo.com\n*.tv.sohu.com\n*.douyu.com\n*.douyucdn.cn\n*.huya.com\n*.msstatic.com',
-      target: 'wlan',
-      enabled: true,
-    },
-  ],
+  groups: desktop
+    ? []
+    : [
+        { id: 'system', name: '内网服务', domains: 'intranet.example.com\nlocalhost\n*.localhost\nlocalhost.*', target: 'system', enabled: true },
+        { id: 'direct', name: 'WLAN 直连', domains: '*.direct.example.com\n*.ippure.com\nipv6.icanhazip.com\napi.ipify.org', target: 'wlan', enabled: true },
+        { id: 'video', name: '国内视频', domains: '*.bilibili.com\n*.iqiyi.com\nv.qq.com\n*.youku.com\n*.douyin.com', target: 'wlan', enabled: true },
+      ],
   upstreams: [{ id: 'local-proxy', name: '本地代理', protocol: 'http', address: '127.0.0.1:7890' }],
   fallback: 'local-proxy',
   cnFallback: 'wlan',
   bypassDomains: 'localhost\n*.localhost\nlocalhost.*\nlocalhost.v.qq.com\nlocalhost.weixin.qq.com\n*.local\n*.lan',
-  cnDns: '223.5.5.5\n119.29.29.29',
-  overseasDns: 'https://dns.google/dns-query',
+  cnDns: DEFAULT_CN_DNS,
+  overseasDns: DEFAULT_OVERSEAS_DNS,
 })
 
 let controllerInfo = { host: '127.0.0.1', port: 17891, secret: 'routeisle-local-secret' }
@@ -376,13 +406,17 @@ function serializeRules() {
 }
 
 let saveRulesTimer = null
-function persistRulesNow(tunEnabling = false) {
+const tunBusy = ref(false)
+async function persistRulesNow(tunEnabling = false, isTunChange = false) {
   if (!isPanelWindow || !rulesLoaded || suppressSave) return
   if (saveRulesTimer) {
     clearTimeout(saveRulesTimer)
     saveRulesTimer = null
   }
-  invoke('save_rules', { rules: serializeRules(), wasRunning: running.value }).catch(async error => {
+  if (isTunChange) tunBusy.value = true
+  try {
+    await invoke('save_rules', { rules: serializeRules(), wasRunning: running.value })
+  } catch (error) {
     console.error('Unable to save proxy rules', error)
     if (tunEnabling && tunEnabled.value) {
       suppressSave = true
@@ -390,16 +424,18 @@ function persistRulesNow(tunEnabling = false) {
       await nextTick()
       suppressSave = false
     }
-    alert(typeof error === 'string' ? error : (tunEnabling ? '启用 TUN 失败' : '保存配置失败'))
-  })
+    showToast(typeof error === 'string' ? error : (tunEnabling ? '启用 TUN 失败' : '保存配置失败'), 'error')
+  } finally {
+    if (isTunChange) tunBusy.value = false
+  }
 }
 
 watch(systemProxyEnabled, () => {
-  persistRulesNow(false)
+  persistRulesNow(false, false)
 })
 
 watch(tunEnabled, (next, prev) => {
-  persistRulesNow(Boolean(next && !prev))
+  persistRulesNow(Boolean(next && !prev), true)
 })
 
 watch(rules, () => {
@@ -407,7 +443,7 @@ watch(rules, () => {
   if (saveRulesTimer) clearTimeout(saveRulesTimer)
   saveRulesTimer = setTimeout(() => {
     saveRulesTimer = null
-    persistRulesNow(false)
+    persistRulesNow(false, false)
   }, 350)
 }, { deep: true })
 
@@ -418,6 +454,7 @@ async function toggleRunning() {
     running.value = !running.value
     return
   }
+  const hadPendingSave = Boolean(saveRulesTimer)
   if (saveRulesTimer) {
     clearTimeout(saveRulesTimer)
     saveRulesTimer = null
@@ -425,16 +462,23 @@ async function toggleRunning() {
   toggling.value = true
   try {
     if (running.value) {
+      if (hadPendingSave) {
+        await invoke('save_rules', { rules: serializeRules(), wasRunning: false }).catch(() => {})
+      }
       await invoke('stop_proxy')
       running.value = false
     } else {
-      const info = await invoke('start_proxy', { rules: serializeRules() })
+      const payload = serializeRules()
+      if (hadPendingSave) {
+        await invoke('save_rules', { rules: payload, wasRunning: false })
+      }
+      const info = await invoke('start_proxy', { rules: payload })
       if (info?.secret) controllerInfo = info
       running.value = true
     }
   } catch (error) {
     console.error('Unable to toggle proxy', error)
-    alert(typeof error === 'string' ? error : '代理切换失败')
+    showToast(typeof error === 'string' ? error : '代理切换失败', 'error')
   } finally {
     toggling.value = false
   }
@@ -525,75 +569,78 @@ function onLogsCleared() {
 
 <template>
   <main v-if="isCapsuleWindow" class="capsule-stage" :class="{ expanded, 'pop-up': popUp }" :data-theme="activeTheme">
-    <button ref="capsuleButtonRef" class="island" :class="{ 'is-dragging': dragging }"
-      @pointerdown="prepareDrag" @pointermove="startDrag" @pointerup="endDrag" @pointercancel="endDrag"
-      :aria-expanded="expanded" @click="toggleIsland">
-      <span class="capsule-brand">
-        <span class="mark" :class="{ running }" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round">
-            <path class="branch-low" d="M10.2 12C13.6 12 14.2 17.2 18.8 17.2" stroke-width="2.3" />
-            <path class="branch-high" d="M10.2 12C13.6 12 14.2 6.8 18.8 6.8" stroke-width="2.4" />
-            <path class="trunk" d="M3.8 12H10.2" stroke-width="2.4" />
-            <circle class="node-high" cx="18.8" cy="6.8" r="2.3" />
-            <circle class="node-low" cx="18.8" cy="17.2" r="2.0" />
-            <circle class="node-root" cx="10.2" cy="12" r="2.2" />
-          </svg>
-        </span>
-        <strong>分流岛</strong>
-      </span>
-      <span class="state" :class="{ running }" aria-hidden="true"><i></i></span>
-      <span class="capsule-right">
-        <span class="capsule-rate">
-          <template v-if="running">
-            <span>↑ {{ formatBytes(traffic.uploadRate) }}/s</span>
-            <span>↓ {{ formatBytes(traffic.downloadRate) }}/s</span>
-          </template>
-          <span v-else class="capsule-idle">未启用</span>
-        </span>
-        <ChevronDown class="chevron" :size="13" aria-hidden="true" />
-      </span>
-    </button>
+    <CapsulePill
+      ref="capsulePillRef"
+      :running="running"
+      :expanded="expanded"
+      :dragging="dragging"
+      :upload-rate="traffic.uploadRate"
+      :download-rate="traffic.downloadRate"
+      @pointerdown="prepareDrag"
+      @pointermove="startDrag"
+      @pointerup="endDrag"
+      @pointercancel="endDrag"
+      @click="toggleIsland"
+    />
   </main>
 
-  <main v-else-if="isPanelWindow" class="panel-stage" :class="{ 'pop-up': popUp }" :data-theme="theme">
+  <main v-else-if="isPanelWindow" class="panel-stage" :class="{ 'pop-up': popUp }" :data-theme="theme" @pointerdown.self="onPanelStageBackdrop">
     <Transition @after-leave="onPanelHidden">
-      <RulePanel v-if="expanded" v-model:system-proxy-enabled="systemProxyEnabled" v-model:tun-enabled="tunEnabled" :theme="theme" :theme-mode="themeMode" :rules="rules" :running="running" :toggling="toggling" :traffic="traffic" :sessions="sessions"
-        @update:theme-mode="setThemeMode" @toggle="toggleRunning" @logs-cleared="onLogsCleared" />
+      <RulePanel
+        v-if="expanded"
+        v-model:system-proxy-enabled="systemProxyEnabled"
+        v-model:tun-enabled="tunEnabled"
+        :theme="theme"
+        :theme-mode="themeMode"
+        :rules="rules"
+        :running="running"
+        :toggling="toggling"
+        :tun-busy="tunBusy"
+        :toast="toast"
+        :traffic="traffic"
+        :sessions="sessions"
+        @update:theme-mode="setThemeMode"
+        @toggle="toggleRunning"
+        @logs-cleared="onLogsCleared"
+        @dismiss-toast="dismissToast"
+        @notify="showToast($event?.message, $event?.tone || 'info')"
+      />
     </Transition>
   </main>
 
   <main v-else class="shell mx-auto px-3 pt-3" :class="{ expanded }" :data-theme="theme">
-    <button class="island" :class="{ 'is-dragging': dragging }"
-      @pointerdown="prepareDrag" @pointermove="startDrag" @pointerup="endDrag" @pointercancel="endDrag"
-      :aria-expanded="expanded" @click="toggleIsland">
-      <span class="capsule-brand">
-        <span class="mark" :class="{ running }" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round">
-            <path class="branch-low" d="M10.2 12C13.6 12 14.2 17.2 18.8 17.2" stroke-width="2.3" />
-            <path class="branch-high" d="M10.2 12C13.6 12 14.2 6.8 18.8 6.8" stroke-width="2.4" />
-            <path class="trunk" d="M3.8 12H10.2" stroke-width="2.4" />
-            <circle class="node-high" cx="18.8" cy="6.8" r="2.3" />
-            <circle class="node-low" cx="18.8" cy="17.2" r="2.0" />
-            <circle class="node-root" cx="10.2" cy="12" r="2.2" />
-          </svg>
-        </span>
-        <strong>分流岛</strong>
-      </span>
-      <span class="state" :class="{ running }" aria-hidden="true"><i></i></span>
-      <span class="capsule-right">
-        <span class="capsule-rate">
-          <template v-if="running">
-            <span>↑ {{ formatBytes(traffic.uploadRate) }}/s</span>
-            <span>↓ {{ formatBytes(traffic.downloadRate) }}/s</span>
-          </template>
-          <span v-else class="capsule-idle">未启用</span>
-        </span>
-        <ChevronDown class="chevron" :size="13" aria-hidden="true" />
-      </span>
-    </button>
+    <CapsulePill
+      :running="running"
+      :expanded="expanded"
+      :dragging="dragging"
+      :upload-rate="traffic.uploadRate"
+      :download-rate="traffic.downloadRate"
+      @pointerdown="prepareDrag"
+      @pointermove="startDrag"
+      @pointerup="endDrag"
+      @pointercancel="endDrag"
+      @click="toggleIsland"
+    />
     <Transition>
-      <RulePanel v-if="expanded" v-model:system-proxy-enabled="systemProxyEnabled" v-model:tun-enabled="tunEnabled" :theme="theme" :theme-mode="themeMode" :rules="rules" :running="running" :toggling="toggling" :traffic="traffic" :sessions="sessions"
-        @update:theme-mode="setThemeMode" @toggle="toggleRunning" @logs-cleared="onLogsCleared" />
+      <RulePanel
+        v-if="expanded"
+        v-model:system-proxy-enabled="systemProxyEnabled"
+        v-model:tun-enabled="tunEnabled"
+        :theme="theme"
+        :theme-mode="themeMode"
+        :rules="rules"
+        :running="running"
+        :toggling="toggling"
+        :tun-busy="tunBusy"
+        :toast="toast"
+        :traffic="traffic"
+        :sessions="sessions"
+        @update:theme-mode="setThemeMode"
+        @toggle="toggleRunning"
+        @logs-cleared="onLogsCleared"
+        @dismiss-toast="dismissToast"
+        @notify="showToast($event?.message, $event?.tone || 'info')"
+      />
     </Transition>
   </main>
 </template>

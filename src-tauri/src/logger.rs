@@ -465,6 +465,98 @@ pub async fn clear_logs(app: AppHandle) -> Result<LogStats, String> {
     .map_err(|e| e.to_string())?
 }
 
+fn read_connection_logs_from_dir(
+    dir: &Path,
+    dates: &[String],
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    limit: usize,
+) -> Vec<ConnectionLogEntry> {
+    let mut entries = Vec::new();
+    for date in dates {
+        if !date.chars().all(|c| c.is_ascii_digit() || c == '-') || date.len() > 16 {
+            continue;
+        }
+        for file_name in [
+            format!("connections-{date}.prev.jsonl"),
+            format!("connections-{date}.jsonl"),
+        ] {
+            let Ok(raw) = fs::read_to_string(dir.join(file_name)) else {
+                continue;
+            };
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(entry) = serde_json::from_str::<ConnectionLogEntry>(trimmed) else {
+                    continue;
+                };
+                if let Some(s) = start_ms {
+                    if entry.timestamp < s {
+                        continue;
+                    }
+                }
+                if let Some(e) = end_ms {
+                    if entry.timestamp > e {
+                        continue;
+                    }
+                }
+                entries.push(entry);
+            }
+        }
+    }
+    if entries.len() > limit {
+        let drop_n = entries.len() - limit;
+        entries.drain(..drop_n);
+    }
+    entries
+}
+
+#[tauri::command]
+pub async fn load_connection_logs(
+    app: AppHandle,
+    date: Option<String>,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    limit: Option<usize>,
+) -> Result<Vec<ConnectionLogEntry>, String> {
+    if is_ui_preview_mode() {
+        return Ok(Vec::new());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = LOG_WRITE_LOCK.lock().expect("log write lock");
+        let dir = data_dir(&app).join("logs");
+        let max_items = limit.unwrap_or(400).clamp(1, 1000);
+        let mut dates: Vec<String> = Vec::new();
+        if let Some(d) = date.filter(|s| !s.trim().is_empty()) {
+            dates.push(d.trim().to_string());
+        } else if let Some(s) = start_ms {
+            let e = end_ms.unwrap_or(s).max(s);
+            let mut cursor = s;
+            let day_ms: u64 = 86_400_000;
+            for _ in 0..4 {
+                let (d, _) = local_date_and_time_from_millis(cursor);
+                if !dates.contains(&d) {
+                    dates.push(d);
+                }
+                if cursor >= e {
+                    break;
+                }
+                cursor = cursor.saturating_add(day_ms).min(e);
+            }
+        } else {
+            let (today, _) = local_date_and_time();
+            dates.push(today);
+        }
+        Ok(read_connection_logs_from_dir(
+            &dir, &dates, start_ms, end_ms, max_items,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn open_logs_dir(app: AppHandle) -> Result<(), String> {
     if is_ui_preview_mode() {
@@ -501,9 +593,52 @@ pub async fn open_logs_dir(app: AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{prune_connection_logs, upsert_session_value};
+    use super::{prune_connection_logs, read_connection_logs_from_dir, upsert_session_value};
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn read_connection_logs_filters_time_range_and_respects_limit() {
+        let dir = std::env::temp_dir().join(format!("routeisle-log-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("connections-2026-01-02.prev.jsonl"),
+            concat!(
+                "{\"timestamp\":1000,\"host\":\"a.test\",\"rule\":\"R\",\"exit\":\"E\",\"failed\":false,\"reason\":\"\"}\n",
+                "{\"timestamp\":2000,\"host\":\"b.test\",\"rule\":\"R\",\"exit\":\"E\",\"failed\":false,\"reason\":\"\",\"count\":3}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("connections-2026-01-02.jsonl"),
+            concat!(
+                "{\"timestamp\":3000,\"host\":\"c.test\",\"rule\":\"R\",\"exit\":\"E\",\"failed\":true,\"reason\":\"超时\"}\n",
+                "{\"timestamp\":4000,\"host\":\"d.test\",\"rule\":\"R\",\"exit\":\"E\",\"failed\":false,\"reason\":\"\"}\n"
+            ),
+        )
+        .unwrap();
+
+        let items = read_connection_logs_from_dir(
+            &dir,
+            &["2026-01-02".into()],
+            Some(1500),
+            Some(3500),
+            10,
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].host, "b.test");
+        assert_eq!(items[0].count, 3);
+        assert_eq!(items[1].host, "c.test");
+
+        let capped = read_connection_logs_from_dir(&dir, &["2026-01-02".into()], None, None, 2);
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[0].host, "c.test");
+        assert_eq!(capped[1].host, "d.test");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn upsert_session_replaces_matching_started_at_and_caps_len() {

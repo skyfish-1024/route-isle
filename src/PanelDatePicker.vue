@@ -19,16 +19,27 @@ function parseYmd(value) {
   return { year: Number(match[1]), month: Number(match[2]), day: Number(match[3]) }
 }
 
-const now = new Date()
-const todayStr = formatYmd(now.getFullYear(), now.getMonth() + 1, now.getDate())
-const viewYear = ref(now.getFullYear())
-const viewMonth = ref(now.getMonth() + 1)
+function currentTodayInfo() {
+  const d = new Date()
+  return {
+    year: d.getFullYear(),
+    month: d.getMonth() + 1,
+    str: formatYmd(d.getFullYear(), d.getMonth() + 1, d.getDate()),
+  }
+}
+
+const initialToday = currentTodayInfo()
+const todayStr = ref(initialToday.str)
+const viewYear = ref(initialToday.year)
+const viewMonth = ref(initialToday.month)
 
 function onOpenChange(nextOpen) {
   open.value = nextOpen
   if (nextOpen) {
+    const fresh = currentTodayInfo()
+    todayStr.value = fresh.str
     const selected = parseYmd(model.value)
-    const d = selected || { year: now.getFullYear(), month: now.getMonth() + 1 }
+    const d = selected || { year: fresh.year, month: fresh.month }
     viewYear.value = d.year
     viewMonth.value = d.month
   }
@@ -62,7 +73,7 @@ const calendarDays = computed(() => {
       dateStr,
       day,
       inMonth: year === viewYear.value && month === viewMonth.value,
-      isToday: dateStr === todayStr,
+      isToday: dateStr === todayStr.value,
       isSelected: dateStr === model.value,
     }
   })

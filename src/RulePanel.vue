@@ -1,6 +1,6 @@
 <script setup>
 import { invoke } from '@tauri-apps/api/core'
-import { ArrowDown, ArrowUp, FolderOpen, Monitor, Moon, Pencil, Plus, RefreshCw, Sun, Trash2 } from '@lucide/vue'
+import { ArrowDown, ArrowUp, FolderOpen, Monitor, Moon, Pencil, Plus, RefreshCw, Sun, Trash2, X } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import { DialogClose, DialogContent, DialogDescription, DialogOverlay, DialogPortal, DialogRoot, DialogTitle, SwitchRoot, SwitchThumb, TabsContent, TabsList, TabsRoot, TabsTrigger } from 'reka-ui'
 import DeleteConfirm from './DeleteConfirm.vue'
@@ -8,9 +8,31 @@ import HistoryPanel from './HistoryPanel.vue'
 import PanelSelect from './PanelSelect.vue'
 import TrafficPanel from './TrafficPanel.vue'
 import { domainsOf, formatBytes } from './utils/format'
+import {
+  DEFAULT_CN_DNS,
+  DEFAULT_OVERSEAS_DNS,
+  RULE_KIND_OPTIONS,
+  buildRuleToken,
+  detectRuleKind,
+  dnsLinesOf,
+  extractWireGuardEndpoint,
+  normalizeRuleList,
+  normalizeUpstreamAddress,
+  suggestRuleForHost,
+  validateUpstreamDraft,
+} from './utils/ruleTokens'
 
-const props = defineProps({ rules: { type: Object, required: true }, theme: { type: String, required: true }, running: Boolean, toggling: Boolean, traffic: { type: Object, required: true }, sessions: { type: Array, required: true } })
-const emit = defineEmits(['toggle', 'logs-cleared'])
+const props = defineProps({
+  rules: { type: Object, required: true },
+  theme: { type: String, required: true },
+  running: Boolean,
+  toggling: Boolean,
+  tunBusy: Boolean,
+  toast: { type: Object, default: null },
+  traffic: { type: Object, required: true },
+  sessions: { type: Array, required: true },
+})
+const emit = defineEmits(['toggle', 'logs-cleared', 'dismiss-toast', 'notify'])
 const desktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 const themeMode = defineModel('themeMode', { type: String, default: 'system' })
 const systemProxyEnabled = defineModel('systemProxyEnabled', { type: Boolean, default: true })
@@ -35,8 +57,6 @@ const editingBypass = ref(false)
 const bypassDraft = ref('')
 const editingDns = ref(false)
 const dnsDraft = ref({ cnDns: '', overseasDns: '' })
-const DEFAULT_CN_DNS = '223.5.5.5\n119.29.29.29'
-const DEFAULT_OVERSEAS_DNS = 'https://dns.google/dns-query'
 const geoipStatus = ref({ exists: false, size: 0, updatedAt: 0 })
 const geoipBusy = ref(false)
 const geoipNote = ref('')
@@ -129,11 +149,8 @@ function editBypass() {
   editingBypass.value = true
 }
 function saveBypass() {
-  props.rules.bypassDomains = [...new Set(domainsOf(bypassDraft.value))].join('\n')
+  props.rules.bypassDomains = normalizeRuleList(bypassDraft.value).join('\n')
   editingBypass.value = false
-}
-function dnsLinesOf(raw) {
-  return [...new Set(String(raw || '').split(/[\s,;]+/).map(s => s.trim()).filter(Boolean))]
 }
 function editDns() {
   dnsDraft.value = {
@@ -162,31 +179,64 @@ function formatGeoipMeta() {
 }
 const editingRuleItem = ref(false)
 const ruleItemDraft = ref({ index: -1, kind: 'suffix', value: '' })
-const ruleKindOptions = [
-  { id: 'suffix', label: '*.后缀', placeholder: '例如 google.com 或 https://mail.google.com' },
-  { id: 'wildcard', label: '*泛域名*', placeholder: '例如 openai 或 cdn-*.example.com' },
-  { id: 'prefix', label: '前缀.*', placeholder: '例如 api.internal' },
-  { id: 'exact', label: '精确', placeholder: '例如 exact.example.com' },
-  { id: 'cidr', label: 'IP/CIDR', placeholder: '例如 10.10.0.0/16 或 10.10.1.5' },
-  { id: 'port', label: 'port:端口', placeholder: '例如 22 或 8000-9000' },
-  { id: 'proc', label: 'proc:进程', placeholder: '例如 ssh.exe（支持粘贴完整路径）' },
-]
+const ruleKindOptions = RULE_KIND_OPTIONS
+const ruleBulkMode = ref(false)
+const ruleSearch = ref('')
 const draftRules = computed(() => (draft.value ? domainsOf(draft.value.domains) : []))
-function detectRuleKind(rule) {
-  const s = String(rule || '').trim()
-  if (/^(?:proc|process):/i.test(s)) return { kind: 'proc', badge: '进程', value: s.replace(/^(?:proc|process):/i, '') }
-  if (/^port:/i.test(s)) return { kind: 'port', badge: '端口', value: s.replace(/^port:/i, '') }
-  if (/^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(s) || (s.includes(':') && /^[0-9a-f:]+(\/\d{1,3})?$/i.test(s))) {
-    return { kind: 'cidr', badge: 'IP', value: s }
+const filteredDraftRules = computed(() => {
+  const q = ruleSearch.value.trim().toLowerCase()
+  return draftRules.value
+    .map((item, idx) => ({ item, idx }))
+    .filter(({ item }) => !q || item.toLowerCase().includes(q))
+})
+const quickAddingRule = ref(false)
+const quickRuleDraft = ref({ token: '', groupId: '' })
+const quickGroupOptions = computed(() => [
+  ...props.rules.groups.map(group => ({
+    id: group.id,
+    name: `${group.name || '未命名规则组'} (${targetName(group.target)})`,
+  })),
+  { id: '__new__', name: '+ 新建规则组...' },
+])
+function openQuickAddRule(host) {
+  const token = suggestRuleForHost(host)
+  if (!token) return
+  quickRuleDraft.value = {
+    token,
+    groupId: props.rules.groups[0]?.id || '__new__',
   }
-  if (s.startsWith('*.') && !s.slice(2).includes('*')) return { kind: 'suffix', badge: '后缀', value: s.slice(2) }
-  if (s.startsWith('*') && s.endsWith('*') && s.length > 2) return { kind: 'wildcard', badge: '泛域', value: s.slice(1, -1) }
-  if (s.endsWith('.*') && !s.slice(0, -2).includes('*')) return { kind: 'prefix', badge: '前缀', value: s.slice(0, -2) }
-  if (s.includes('*') || s.includes('?')) return { kind: 'wildcard', badge: '通配', value: s }
-  return { kind: 'exact', badge: '精确', value: s }
+  quickAddingRule.value = true
+}
+function saveQuickAddRule() {
+  const tokens = normalizeRuleList(quickRuleDraft.value.token)
+  if (!tokens.length) return
+  const groupId = quickRuleDraft.value.groupId
+  quickAddingRule.value = false
+  if (groupId === '__new__') {
+    draft.value = {
+      id: crypto.randomUUID(),
+      name: '',
+      domains: tokens.join('\n'),
+      target: 'wlan',
+      enabled: true,
+    }
+    ruleBulkMode.value = false
+    ruleSearch.value = ''
+    editingRuleItem.value = false
+    tab.value = 'rules'
+    editing.value = true
+    return
+  }
+  const group = props.rules.groups.find(item => item.id === groupId)
+  if (!group) return
+  const merged = normalizeRuleList(`${group.domains || ''}\n${tokens.join('\n')}`)
+  group.domains = merged.join('\n')
+  emit('notify', { message: `已加入「${group.name || '未命名规则组'}」：${tokens.join(', ')}`, tone: 'info' })
 }
 function editGroup(group = null) {
-  draft.value = group ? { ...group } : { id: crypto.randomUUID(), name: '', domains: '', target: 'system' }
+  draft.value = group ? { ...group } : { id: crypto.randomUUID(), name: '', domains: '', target: 'system', enabled: true }
+  ruleBulkMode.value = false
+  ruleSearch.value = ''
   editingRuleItem.value = false
   editing.value = true
 }
@@ -205,65 +255,6 @@ function removeRuleItem(index) {
   const list = [...draftRules.value]
   list.splice(index, 1)
   draft.value.domains = list.join('\n')
-}
-function extractHostToken(raw) {
-  let s = String(raw || '').trim()
-  if (!s) return ''
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) {
-    try {
-      s = new URL(s).hostname
-    } catch {
-      s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0]
-    }
-  } else {
-    s = s.split(/[/?#]/)[0]
-  }
-  if (!s.includes(':') || s.split(':').length === 2) {
-    s = s.replace(/:\d+$/, '')
-  }
-  return s.trim().toLowerCase()
-}
-function buildRuleToken(raw, kind) {
-  const s = String(raw || '').trim()
-  if (!s) return ''
-  if (kind === 'proc') {
-    const cleaned = s.replace(/^(?:proc|process):/i, '').replace(/^["']|["']$/g, '').trim()
-    const exe = cleaned.split(/[\\/]/).pop()?.trim()
-    return exe ? `proc:${exe}` : ''
-  }
-  if (kind === 'port') {
-    const expr = s.replace(/^port:/i, '').trim()
-    const range = expr.match(/^(\d{1,5})-(\d{1,5})$/)
-    if (range) {
-      const a = Number(range[1])
-      const b = Number(range[2])
-      return a >= 1 && b <= 65535 && a <= b ? `port:${a}-${b}` : ''
-    }
-    if (/^\d{1,5}$/.test(expr)) {
-      const p = Number(expr)
-      return p >= 1 && p <= 65535 ? `port:${p}` : ''
-    }
-    return ''
-  }
-  if (kind === 'cidr') {
-    return s.replace(/^\.+/, '').trim()
-  }
-  const host = extractHostToken(s)
-  if (!host) return ''
-  if (kind === 'suffix') {
-    const clean = host.replace(/^\*+\.?/, '').replace(/^\.+/, '')
-    return clean ? `*.${clean}` : ''
-  }
-  if (kind === 'wildcard') {
-    const clean = host.replace(/^\.+/, '')
-    if (!clean) return ''
-    return /[*?]/.test(clean) ? clean : `*${clean}*`
-  }
-  if (kind === 'prefix') {
-    const clean = host.replace(/\.?\*+$/, '').replace(/^\.+/, '')
-    return clean ? `${clean}.*` : ''
-  }
-  return host.replace(/^\.+/, '')
 }
 const ruleItemPreview = computed(() => {
   const tokens = domainsOf(ruleItemDraft.value.value)
@@ -286,8 +277,9 @@ function saveRuleItem() {
 }
 function saveGroup() {
   const group = draft.value
+  if (!group || !group.name.trim() || !draftRules.value.length) return
   const index = props.rules.groups.findIndex(item => item.id === group.id)
-  const saved = { ...group, name: group.name.trim(), domains: [...new Set(domainsOf(group.domains))].join('\n') }
+  const saved = { ...group, name: group.name.trim(), domains: normalizeRuleList(group.domains).join('\n') }
   if (index < 0) props.rules.groups.push(saved)
   else props.rules.groups[index] = saved
   editing.value = false
@@ -298,10 +290,6 @@ function moveGroup(index, delta) {
   const list = props.rules.groups
   const [item] = list.splice(index, 1)
   list.splice(target, 0, item)
-}
-function extractWireGuardEndpoint(confText) {
-  const match = String(confText || '').match(/^\s*Endpoint\s*=\s*([^\r\n#;]+)/im)
-  return match ? match[1].trim() : ''
 }
 function protocolLabel(protocol) {
   const found = protocols.find(item => item.id === protocol)
@@ -343,15 +331,11 @@ const interfaceOptions = computed(() => {
   if (current && !list.includes(current)) list.unshift(current)
   return list.map(name => ({ id: name, name }))
 })
-const upstreamCanSave = computed(() => {
-  const item = upstreamDraft.value
-  if (!item || !item.name?.trim()) return false
-  if (item.protocol === 'wireguard') return Boolean(item.wireguardConf?.trim())
-  return Boolean(item.address?.trim())
-})
+const upstreamValidation = computed(() => validateUpstreamDraft(upstreamDraft.value))
+const upstreamCanSave = computed(() => upstreamValidation.value.ok)
 const importingFile = ref(false)
 const hasOpenEditor = computed(() =>
-  editing.value || editingRuleItem.value || editingUpstream.value || editingBypass.value || editingDns.value || importingFile.value
+  editing.value || editingRuleItem.value || quickAddingRule.value || editingUpstream.value || editingBypass.value || editingDns.value || importingFile.value
 )
 watch(hasOpenEditor, (locked) => {
   if (desktop) invoke('set_panel_blur_lock', { locked }).catch(() => {})
@@ -400,7 +384,7 @@ function saveUpstream() {
   const wgConf = isWg ? upstream.wireguardConf.trim() : undefined
   const address = isWg
     ? (extractWireGuardEndpoint(wgConf) || upstream.address.trim() || 'WireGuard')
-    : upstream.address.trim()
+    : normalizeUpstreamAddress(upstream.address, upstream.protocol)
   const saved = {
     id: upstream.id,
     name: upstream.name.trim(),
@@ -458,7 +442,7 @@ function removeUpstream(id) {
         <TrafficPanel :traffic="traffic" />
       </TabsContent>
       <TabsContent value="history">
-        <HistoryPanel :traffic="traffic" :sessions="sessions" :rules="rules" :theme="theme" />
+        <HistoryPanel :traffic="traffic" :sessions="sessions" :rules="rules" :theme="theme" @quick-add-rule="openQuickAddRule" />
       </TabsContent>
       <TabsContent value="rules">
         <TransitionGroup name="rule-list" tag="div" class="panel-scroll">
@@ -592,10 +576,10 @@ function removeUpstream(id) {
             <SwitchThumb class="rule-switch-thumb" />
           </SwitchRoot>
         </label>
-        <label class="footer-switch" :class="{ 'is-busy': toggling }">
+        <label class="footer-switch" :class="{ 'is-busy': toggling || tunBusy }">
           <span>TUN</span>
-          <SwitchRoot v-model="tunEnabled" :disabled="toggling" class="compact-switch" aria-label="启用 TUN">
-            <SwitchThumb class="rule-switch-thumb" />
+          <SwitchRoot v-model="tunEnabled" :disabled="toggling || tunBusy" :aria-busy="tunBusy" class="compact-switch" aria-label="启用 TUN">
+            <SwitchThumb class="rule-switch-thumb" :class="{ 'is-loading': tunBusy }" />
           </SwitchRoot>
         </label>
         <label class="footer-switch" :class="{ 'is-busy': toggling }">
@@ -606,6 +590,14 @@ function removeUpstream(id) {
         </label>
       </div>
     </footer>
+    <Transition name="panel-toast">
+      <div v-if="toast?.message" class="panel-toast" :class="toast.tone || 'error'" role="status" aria-live="polite">
+        <span :title="toast.message">{{ toast.message }}</span>
+        <button type="button" class="toast-close" aria-label="关闭提示" @click="emit('dismiss-toast')">
+          <X :size="12" aria-hidden="true" />
+        </button>
+      </div>
+    </Transition>
     <DialogRoot v-model:open="editing">
       <DialogPortal>
         <DialogOverlay class="editor-overlay" />
@@ -619,26 +611,55 @@ function removeUpstream(id) {
               <div class="rule-table-section">
                 <div class="label-row">
                   <span class="rule-table-label">规则列表 <small>({{ draftRules.length }})</small></span>
-                  <button type="button" class="inline-action" @click="openRuleItemEditor(-1)">+ 添加规则</button>
-                </div>
-                <div class="rule-mini-table">
-                  <div v-if="!draftRules.length" class="rule-mini-empty">暂无规则，点击右上角“+ 添加规则”</div>
-                  <div v-for="(item, idx) in draftRules" :key="`${idx}-${item}`" class="rule-mini-row">
-                    <span class="rule-kind-badge">{{ detectRuleKind(item).badge }}</span>
-                    <span class="rule-mini-val address" :title="item">{{ item }}</span>
-                    <div class="rule-mini-ops">
-                      <button type="button" class="mini-op-btn" title="编辑规则" @click="openRuleItemEditor(idx)"><Pencil :size="12" /></button>
-                      <button type="button" class="mini-op-btn danger" title="删除规则" @click="removeRuleItem(idx)"><Trash2 :size="12" /></button>
-                    </div>
+                  <div class="rule-table-ops">
+                    <button type="button" class="inline-action subtle" @click="ruleBulkMode = !ruleBulkMode">
+                      {{ ruleBulkMode ? '列表模式' : '批量文本' }}
+                    </button>
+                    <button v-if="!ruleBulkMode" type="button" class="inline-action" @click="openRuleItemEditor(-1)">+ 添加规则</button>
                   </div>
                 </div>
+                <textarea
+                  v-if="ruleBulkMode"
+                  v-model="draft.domains"
+                  rows="6"
+                  spellcheck="false"
+                  class="rule-bulk-area"
+                  placeholder="每行一条规则，支持 *.example.com、10.10.0.0/16、port:22、proc:ssh.exe"
+                />
+                <template v-else>
+                  <input
+                    v-if="draftRules.length > 6"
+                    v-model="ruleSearch"
+                    type="search"
+                    class="rule-search-input"
+                    placeholder="筛选规则..."
+                    aria-label="筛选规则"
+                  />
+                  <div class="rule-mini-table">
+                    <div v-if="!draftRules.length" class="rule-mini-empty">暂无规则，点击右上角“+ 添加规则”或切换“批量文本”</div>
+                    <div v-else-if="!filteredDraftRules.length" class="rule-mini-empty">没有匹配的规则</div>
+                    <div v-for="{ item, idx } in filteredDraftRules" :key="`${idx}-${item}`" class="rule-mini-row">
+                      <span class="rule-kind-badge">{{ detectRuleKind(item).badge }}</span>
+                      <span class="rule-mini-val address" :title="item">{{ item }}</span>
+                      <div class="rule-mini-ops">
+                        <button type="button" class="mini-op-btn" title="编辑规则" @click="openRuleItemEditor(idx)"><Pencil :size="12" /></button>
+                        <button type="button" class="mini-op-btn danger" title="删除规则" @click="removeRuleItem(idx)"><Trash2 :size="12" /></button>
+                      </div>
+                    </div>
+                  </div>
+                </template>
               </div>
             </div>
             <div class="editor-actions">
               <PanelSelect v-model="draft.target" :options="targets" :theme="theme" label="出口选择" />
               <div class="editor-buttons">
                 <DialogClose type="button">取消</DialogClose>
-                <button type="submit" class="action" :disabled="!draft.name.trim() || !draftRules.length">保存</button>
+                <button
+                  type="submit"
+                  class="action"
+                  :disabled="!draft.name.trim() || !draftRules.length"
+                  :title="!draft.name.trim() ? '请先填写规则组名称' : (!draftRules.length ? '请至少添加 1 条规则' : '保存')"
+                >保存</button>
               </div>
             </div>
           </form>
@@ -739,12 +760,45 @@ function removeUpstream(id) {
                 </label>
               </div>
               <label v-else>地址<input v-model="upstreamDraft.address" required placeholder="主机:端口（例如 127.0.0.1:7890）" /></label>
+              <p v-if="!upstreamValidation.ok && (upstreamDraft.name || upstreamDraft.address || upstreamDraft.wireguardConf)" class="field-hint">
+                {{ upstreamValidation.message }}
+              </p>
             </div>
             <div class="editor-actions">
               <PanelSelect v-model="upstreamDraft.protocol" :options="protocols" :theme="theme" label="协议" />
               <div class="editor-buttons">
                 <DialogClose type="button">取消</DialogClose>
-                <button type="submit" class="action" :disabled="!upstreamCanSave">保存</button>
+                <button type="submit" class="action" :disabled="!upstreamCanSave" :title="upstreamValidation.message || '保存'">保存</button>
+              </div>
+            </div>
+          </form>
+        </DialogContent>
+      </DialogPortal>
+    </DialogRoot>
+    <DialogRoot v-model:open="quickAddingRule">
+      <DialogPortal>
+        <DialogOverlay class="editor-overlay" />
+        <DialogContent as-child>
+          <form class="editor editor-sub" :data-theme="theme" @submit.prevent="saveQuickAddRule">
+            <div class="editor-head">
+              <DialogTitle class="editor-title">快速加入分流规则</DialogTitle>
+            </div>
+            <div class="editor-body">
+              <DialogDescription class="editor-note">已根据日志自动生成建议规则，可微调后加入对应规则组。</DialogDescription>
+              <label>
+                规则内容
+                <input v-model="quickRuleDraft.token" required autofocus placeholder="*.example.com" />
+              </label>
+              <label>
+                目标规则组
+                <PanelSelect v-model="quickRuleDraft.groupId" :options="quickGroupOptions" :theme="theme" label="目标规则组" />
+              </label>
+            </div>
+            <div class="editor-actions">
+              <span />
+              <div class="editor-buttons">
+                <DialogClose type="button">取消</DialogClose>
+                <button type="submit" class="action" :disabled="!normalizeRuleList(quickRuleDraft.token).length">加入</button>
               </div>
             </div>
           </form>
@@ -845,7 +899,7 @@ textarea { resize: vertical; }
 button:hover { border-color: var(--accent); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .action { background: var(--accent); color: var(--ink); border-color: transparent; border-radius: 999px; padding-inline: 12px; font-weight: 600; }
-.panel { display: flex; flex-direction: column; box-sizing: border-box; height: 350px; padding: 14px; border-radius: 18px; background: var(--surface); backdrop-filter: blur(24px) saturate(180%); border: 1px solid var(--edge); box-shadow: 0 4px 12px #0000001c, inset 0 1px #ffffff0a; }
+.panel { position: relative; display: flex; flex-direction: column; box-sizing: border-box; height: 350px; padding: 14px; border-radius: 18px; background: var(--surface); backdrop-filter: blur(24px) saturate(180%); border: 1px solid var(--edge); box-shadow: 0 4px 12px #0000001c, inset 0 1px #ffffff0a; }
 :where(.panel) { margin-top: 8px; }
 .panel-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .tabs-wrap { margin-bottom: 12px; }
@@ -944,6 +998,20 @@ footer { border-top: 1px solid var(--edge); padding-top: 12px; }
 .preset-chip { padding: 3px 8px; border: 1px solid var(--edge); border-radius: 6px; background: var(--field); color: var(--muted); font-size: 11px; line-height: 1.4; cursor: pointer; }
 .preset-chip:hover { border-color: var(--accent); color: var(--foreground); }
 .preset-chip.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--field)); color: var(--accent); font-weight: 500; }
+.rule-table-ops { display: flex; align-items: center; gap: 5px; }
+.inline-action.subtle { background: var(--hover); color: var(--muted); }
+.inline-action.subtle:hover { color: var(--foreground); background: color-mix(in srgb, var(--foreground) 12%, transparent); }
+.rule-search-input { height: 24px; padding: 0 8px !important; border-radius: 7px; font-size: 11px !important; }
+.rule-bulk-area { font-family: "SF Mono", Consolas, monospace; font-size: 11px; line-height: 1.5; min-height: 122px; }
+.field-hint { margin: 2px 0 6px; font-size: 11px; color: #e8657b; }
+.panel-toast { position: absolute; left: 14px; right: 14px; bottom: 48px; z-index: 15; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border: 1px solid var(--edge); border-radius: 10px; background: color-mix(in srgb, var(--surface) 94%, #000); backdrop-filter: blur(18px); box-shadow: 0 6px 18px rgba(0, 0, 0, .24); font-size: 11px; }
+.panel-toast.error { border-color: color-mix(in srgb, #ef4444 45%, var(--edge)); color: #f87171; }
+.panel-toast.info { border-color: color-mix(in srgb, var(--accent) 45%, var(--edge)); color: var(--accent); }
+.panel-toast > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.toast-close { display: grid; place-items: center; flex: none; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: inherit; opacity: .75; }
+.toast-close:hover { opacity: 1; background: var(--hover); }
+.panel-toast-enter-active, .panel-toast-leave-active { transition: opacity .16s ease, transform .16s ease; }
+.panel-toast-enter-from, .panel-toast-leave-to { opacity: 0; transform: translateY(6px); }
 .rule-preview { margin: 2px 0 4px; font-size: 11px; color: var(--muted); word-break: break-all; }
 .rule-preview code { font-family: "SF Mono", Consolas, monospace; color: var(--accent); }
 @media (prefers-reduced-motion: reduce) { .tabs::before, .rule-switch-thumb { transition: none; } .rule-switch-thumb.is-loading::after { animation: none; } }
