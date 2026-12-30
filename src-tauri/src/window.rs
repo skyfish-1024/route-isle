@@ -633,6 +633,7 @@ pub fn toggle_panel_visibility(
             let _ = ensure_window_size(&capsule, CAPSULE_WIN_W, CAPSULE_WIN_H, None, false);
             let _ = capsule.show();
         }
+        emit_capsule_visibility(app, true);
         let up = position_panel_near_capsule(app, current_insets)?;
         if let Some(panel) = app.get_webview_window("panel") {
             let _ = panel.show();
@@ -699,6 +700,20 @@ pub fn hide_panel(app: AppHandle, saved: State<'_, IslandPosition>) -> Result<()
     Ok(())
 }
 
+pub fn emit_capsule_visibility(app: &AppHandle, visible: bool) {
+    let _ = app.emit_to("panel", "capsule-visibility", visible);
+    if visible {
+        let payload = app
+            .state::<IslandPosition>()
+            .0
+            .lock()
+            .expect("window state lock")
+            .capsule_state
+            .clone();
+        let _ = app.emit_to("main", "capsule-state", &payload);
+    }
+}
+
 #[tauri::command]
 pub fn sync_capsule_state(
     app: AppHandle,
@@ -716,7 +731,13 @@ pub fn sync_capsule_state(
         inner.capsule_state.theme = theme;
         inner.capsule_state.clone()
     };
-    let _ = app.emit_to("main", "capsule-state", &payload);
+    let main_visible = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(true);
+    if main_visible {
+        let _ = app.emit_to("main", "capsule-state", &payload);
+    }
 }
 
 #[tauri::command]

@@ -31,6 +31,13 @@ function matchesRule(clean, matcher) {
   return matcher.regex.test(clean)
 }
 
+const isNonDomainRule = (pattern) =>
+  pattern.startsWith('proc:') ||
+  pattern.startsWith('process:') ||
+  pattern.startsWith('port:') ||
+  /^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(pattern) ||
+  (pattern.includes(':') && /^[0-9a-f:]+(\/\d{1,3})?$/i.test(pattern))
+
 export function buildRouteLookup(rules) {
   const outboundToExit = new Map([
     ['DIRECT', { exitId: 'system', exitName: 'Windows 选路' }],
@@ -44,10 +51,13 @@ export function buildRouteLookup(rules) {
     })
   }
 
-  const domains = []
+  const exactMap = new Map()
+  const suffixMap = new Map()
+  const wildcards = []
   const seen = new Set()
   const activeRules = []
   const activeExits = new Map()
+  let nextOrder = 0
 
   for (const group of rules.groups || []) {
     if (group.enabled === false) continue
@@ -56,25 +66,25 @@ export function buildRouteLookup(rules) {
     const exitName = exitNameFor(group.target, rules.upstreams)
     activeExits.set(group.target, exitName)
 
-const isNonDomainRule = (pattern) =>
-  pattern.startsWith('proc:') ||
-  pattern.startsWith('process:') ||
-  pattern.startsWith('port:') ||
-  /^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(pattern) ||
-  (pattern.includes(':') && /^[0-9a-f:]+(\/\d{1,3})?$/i.test(pattern))
-
     for (const raw of domainsOf(group.domains)) {
       const pattern = raw.replace(/^\.+/, '').toLowerCase()
       if (!pattern || seen.has(pattern) || isNonDomainRule(pattern)) continue
       seen.add(pattern)
-      domains.push({
-        pattern,
-        matcher: compilePattern(pattern),
+      const matcher = compilePattern(pattern)
+      const meta = {
+        order: nextOrder++,
         ruleId: group.id,
         ruleName,
         exitId: group.target,
         exitName,
-      })
+      }
+      if (matcher.kind === 'exact') {
+        if (!exactMap.has(matcher.value)) exactMap.set(matcher.value, meta)
+      } else if (matcher.kind === 'suffix') {
+        if (!suffixMap.has(matcher.value)) suffixMap.set(matcher.value, meta)
+      } else {
+        wildcards.push({ ...meta, matcher })
+      }
     }
   }
 
@@ -87,6 +97,33 @@ const isNonDomainRule = (pattern) =>
   }
   activeRules.push(['unmatched', '未匹配'])
   activeExits.set(fallbackExitId, fallbackExitName)
+
+  function lookupDomainMeta(clean) {
+    let best = exactMap.get(clean) || null
+
+    if (suffixMap.size > 0) {
+      let candidate = clean
+      while (candidate) {
+        const hit = suffixMap.get(candidate)
+        if (hit && (!best || hit.order < best.order)) {
+          best = hit
+        }
+        const dot = candidate.indexOf('.')
+        if (dot < 0) break
+        candidate = candidate.slice(dot + 1)
+      }
+    }
+
+    for (const item of wildcards) {
+      if (best && item.order >= best.order) break
+      if (matchesRule(clean, item.matcher)) {
+        best = item
+        break
+      }
+    }
+
+    return best
+  }
 
   function resolve(hostOrPayload = '', outboundHint = '', ruleType = '') {
     const rawStr = String(hostOrPayload).trim()
@@ -111,14 +148,13 @@ const isNonDomainRule = (pattern) =>
       .toLowerCase()
 
     if (clean) {
-      for (const meta of domains) {
-        if (matchesRule(clean, meta.matcher)) {
-          return {
-            ruleId: meta.ruleId,
-            ruleName: meta.ruleName,
-            exitId: meta.exitId,
-            exitName: meta.exitName,
-          }
+      const meta = lookupDomainMeta(clean)
+      if (meta) {
+        return {
+          ruleId: meta.ruleId,
+          ruleName: meta.ruleName,
+          exitId: meta.exitId,
+          exitName: meta.exitName,
         }
       }
     }

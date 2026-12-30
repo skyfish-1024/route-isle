@@ -1,6 +1,9 @@
 use crate::{
     proxy::{is_ui_preview_mode, stop_proxy_internal, ProxyManager},
-    window::{reconcile_windows_for_display, toggle_panel_visibility, IslandPosition, PanelVisibilityEvent},
+    window::{
+        emit_capsule_visibility, reconcile_windows_for_display, toggle_panel_visibility,
+        IslandPosition, PanelVisibilityEvent,
+    },
 };
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -12,6 +15,7 @@ fn show_capsule(app: &AppHandle) {
     if let Some(capsule) = app.get_webview_window("main") {
         let _ = capsule.show();
         reconcile_windows_for_display(app, None, false);
+        emit_capsule_visibility(app, true);
         let _ = capsule.set_focus();
     }
 }
@@ -36,6 +40,7 @@ fn hide_all_windows(app: &AppHandle) {
     if let Some(capsule) = app.get_webview_window("main") {
         let _ = capsule.hide();
     }
+    emit_capsule_visibility(app, false);
 }
 
 pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {

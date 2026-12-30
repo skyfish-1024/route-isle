@@ -1,8 +1,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
+    collections::hash_map::RandomState,
     fs,
+    hash::{BuildHasher, Hasher},
+    io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager};
@@ -13,6 +17,125 @@ pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub const PROXY_PORT: u16 = 17890;
 pub const CONTROLLER_PORT: u16 = 17891;
 pub const CONTROLLER_SECRET: &str = "routeisle-local-secret";
+
+static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(target_os = "windows")]
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(
+        h_algorithm: *mut std::ffi::c_void,
+        pb_buffer: *mut u8,
+        cb_buffer: u32,
+        dw_flags: u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn MoveFileExW(
+        lp_existing_file_name: *const u16,
+        lp_new_file_name: *const u16,
+        dw_flags: u32,
+    ) -> i32;
+}
+
+pub fn generate_controller_secret() -> String {
+    let mut bytes = [0u8; 16];
+    #[cfg(target_os = "windows")]
+    let filled = {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        status == 0
+    };
+    #[cfg(not(target_os = "windows"))]
+    let filled = false;
+    if !filled {
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u64(now_millis());
+        h1.write_u32(std::process::id());
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u64(TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed));
+        h2.write_u64(h1.finish());
+        bytes[..8].copy_from_slice(&h1.finish().to_le_bytes());
+        bytes[8..].copy_from_slice(&h2.finish().to_le_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let src: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_file(&tmp_path);
+        Err(err.to_string())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.to_string());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuleGroup {
@@ -343,9 +466,40 @@ pub fn save_rules_to_disk(app: &AppHandle, rules: &RulesPayload) -> Result<(), S
     map.insert("fallback".into(), json!(rules.fallback));
     map.insert("cnFallback".into(), json!(rules.cn_fallback));
     map.insert("bypassDomains".into(), json!(rules.bypass_domains));
+    map.insert("cnDns".into(), json!(rules.cn_dns));
+    map.insert("overseasDns".into(), json!(rules.overseas_dns));
     map.insert("systemProxyEnabled".into(), json!(rules.system_proxy_enabled));
     map.insert("tunEnabled".into(), json!(rules.tun_enabled));
 
     let serialized = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
-    fs::write(&path, serialized).map_err(|e| e.to_string())
+    atomic_write(&path, serialized.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{atomic_write, generate_controller_secret};
+    use std::fs;
+
+    #[test]
+    fn generated_controller_secrets_are_hex_and_unique() {
+        let a = generate_controller_secret();
+        let b = generate_controller_secret();
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn atomic_write_creates_and_replaces_file() {
+        let path = std::env::temp_dir().join(format!(
+            "routeisle-atomic-test-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        atomic_write(&path, b"{\"v\":1}").expect("first atomic write");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"v\":1}");
+        atomic_write(&path, b"{\"v\":2}").expect("replace atomic write");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"v\":2}");
+        let _ = fs::remove_file(&path);
+    }
 }

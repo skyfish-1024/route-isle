@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { formatBytes } from './traffic'
 import { exitNameFor } from './services/routeMatcher'
 import PanelDatePicker from './PanelDatePicker.vue'
@@ -21,6 +21,8 @@ const trendRangeOptions = [
 ]
 
 const logSession = ref(null)
+const logsPaused = ref(false)
+const pausedLogsSnapshot = ref([])
 const logQuery = ref('')
 const logExit = ref('all')
 const logResult = ref('all')
@@ -251,7 +253,38 @@ function inspectTrend(event) {
   hoverIndex.value = index
 }
 
-const logs = computed(() => logSession.value ? logSession.value.logs || [] : props.traffic.logs)
+const logs = computed(() => {
+  if (logSession.value) return logSession.value.logs || []
+  return logsPaused.value ? pausedLogsSnapshot.value : props.traffic.logs
+})
+const pausedPendingCount = computed(() => {
+  if (!logsPaused.value || logSession.value) return 0
+  const lastSnapId = pausedLogsSnapshot.value.at(-1)?.id || 0
+  let added = 0
+  const snapCountById = new Map(pausedLogsSnapshot.value.map(item => [item.id, item.count || 1]))
+  for (const item of props.traffic.logs) {
+    if ((item.id || 0) > lastSnapId) {
+      added += item.count || 1
+    } else if (snapCountById.has(item.id)) {
+      added += Math.max(0, (item.count || 1) - snapCountById.get(item.id))
+    }
+  }
+  return added
+})
+watch([() => props.traffic, () => props.traffic.logs], () => {
+  logsPaused.value = false
+  pausedLogsSnapshot.value = []
+})
+function toggleLogsPause() {
+  if (logSession.value) return
+  if (!logsPaused.value) {
+    pausedLogsSnapshot.value = props.traffic.logs.map(item => ({ ...item }))
+    logsPaused.value = true
+  } else {
+    logsPaused.value = false
+    pausedLogsSnapshot.value = []
+  }
+}
 const exitOptions = computed(() => [
   { id: 'all', name: '出口' },
   ...Array.from(new Set(logs.value.map(log => log.exit)), name => ({ id: 'exit:' + name, name })),
@@ -274,6 +307,8 @@ const filteredLogs = computed(() => {
 
 function openLogs(session = null) {
   logSession.value = session
+  logsPaused.value = false
+  pausedLogsSnapshot.value = []
   logQuery.value = ''
   logExit.value = 'all'
   logResult.value = 'all'
@@ -366,11 +401,22 @@ const sampleTimeFormat = new Intl.DateTimeFormat('zh-CN', {
     <template v-else>
       <div class="log-heading">
         <span>{{ logSession ? dateFormat.format(logSession.startedAt) + ' 的日志' : '当前运行日志' }}</span>
-        <span>{{ filteredLogs.length }} / {{ logs.length }} 条</span>
+        <div class="log-heading-right">
+          <button v-if="!logSession" type="button" class="log-pause-btn" :class="{ paused: logsPaused }" @click="toggleLogsPause">
+            {{ logsPaused ? (pausedPendingCount > 0 ? `继续 (+${pausedPendingCount})` : '继续滚动') : '暂停刷屏' }}
+          </button>
+          <span>{{ filteredLogs.length }} / {{ logs.length }} 条</span>
+        </div>
       </div>
       <div class="traffic-scroll history-list" role="region" aria-label="代理日志" tabindex="0">
         <article v-for="(log, index) in filteredLogs" :key="log.id || (log.timestamp + '-' + index)" class="log-entry">
-          <div><strong :title="log.host">{{ log.host }}</strong><span :class="{ failed: log.failed }">{{ log.failed ? log.reason : '成功' }}</span></div>
+          <div>
+            <span class="log-host-wrap">
+              <strong :title="log.host">{{ log.host }}</strong>
+              <em v-if="log.count > 1" class="log-count" :title="`短时间内合并 ${log.count} 次相同连接`">×{{ log.count }}</em>
+            </span>
+            <span :class="{ failed: log.failed }">{{ log.failed ? log.reason : '成功' }}</span>
+          </div>
           <div><span>{{ log.rule }} → {{ log.exit }}</span><time>{{ sampleTimeFormat.format(log.timestamp) }}</time></div>
         </article>
         <p v-if="!filteredLogs.length" class="traffic-empty">{{ logs.length ? '没有符合筛选条件的日志。' : '没有连接日志。' }}</p>
@@ -423,7 +469,13 @@ const sampleTimeFormat = new Intl.DateTimeFormat('zh-CN', {
 .history-row { flex: none; margin-top: 4px; border-radius: 6px; background: var(--cell); }
 .history-summary > span:nth-child(2) { margin-left: auto; color: var(--muted); white-space: nowrap; }
 .log-link { flex: none; border: 0; background: transparent; color: var(--accent); font: inherit; }
-.log-heading { display: flex; justify-content: space-between; gap: 6px; margin: 4px 0; color: var(--muted); font-size: 11px; }
+.log-heading { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin: 4px 0; color: var(--muted); font-size: 11px; }
+.log-heading-right { display: flex; align-items: center; gap: 8px; }
+.log-pause-btn { border: 0; border-radius: 5px; padding: 1px 6px; background: var(--hover); color: var(--muted); font: inherit; font-size: 10px; line-height: 1.5; cursor: pointer; }
+.log-pause-btn:hover { color: var(--foreground); }
+.log-pause-btn.paused { background: color-mix(in srgb, var(--accent) 18%, var(--hover)); color: var(--accent); }
+.log-host-wrap { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.log-count { flex: none; padding: 0 5px; border-radius: 999px; background: var(--hover); color: var(--muted); font-style: normal; font-size: 10px; font-variant-numeric: tabular-nums; line-height: 1.45; }
 .history-filters { display: grid; grid-template-columns: 94px minmax(62px, 1fr) minmax(62px, 1fr); gap: 4px; flex: 0 1 236px; margin-left: auto; align-items: center; }
 .trend-filters { grid-template-columns: 78px minmax(62px, 1fr) minmax(62px, 1fr); flex: 0 1 224px; }
 .log-filters { display: grid; grid-template-columns: minmax(68px, 1fr) 94px 54px 54px; gap: 4px; flex: 1 1 280px; margin-left: auto; align-items: center; }

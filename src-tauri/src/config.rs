@@ -1,6 +1,4 @@
-use crate::models::{
-    split_domains, RulesPayload, Upstream, CONTROLLER_PORT, CONTROLLER_SECRET, PROXY_PORT,
-};
+use crate::models::{split_domains, RulesPayload, Upstream, CONTROLLER_PORT, PROXY_PORT};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -827,7 +825,10 @@ fn parse_wireguard_conf(
     })
 }
 
-pub fn build_mihomo_config(payload: &RulesPayload) -> Result<Value, String> {
+pub fn build_mihomo_config(
+    payload: &RulesPayload,
+    controller_secret: &str,
+) -> Result<Value, String> {
     let physical_iface = win_net::detect_physical_interface();
     let mut proxies = vec![json!({
         "name": "PhysicalDirect",
@@ -1159,7 +1160,7 @@ fn plain_ip_dns(servers: &[String]) -> Vec<String> {
             "allow-origins": ["*"],
             "allow-private-network": true
         },
-        "secret": CONTROLLER_SECRET,
+        "secret": controller_secret,
         "tun": {
             "enable": payload.tun_enabled,
             "device": "RouteIsle",
@@ -1186,7 +1187,12 @@ fn plain_ip_dns(servers: &[String]) -> Vec<String> {
     }))
 }
 
-pub fn controller_request(method: &str, path: &str, body: Option<&str>) -> Result<String, String> {
+pub fn controller_request(
+    method: &str,
+    path: &str,
+    controller_secret: &str,
+    body: Option<&str>,
+) -> Result<String, String> {
     let addr: SocketAddr = format!("127.0.0.1:{CONTROLLER_PORT}")
         .parse()
         .map_err(|e: std::net::AddrParseError| e.to_string())?;
@@ -1198,11 +1204,11 @@ pub fn controller_request(method: &str, path: &str, body: Option<&str>) -> Resul
     let payload = body.unwrap_or("");
     let request = if payload.is_empty() {
         format!(
-            "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{CONTROLLER_PORT}\r\nAuthorization: Bearer {CONTROLLER_SECRET}\r\nConnection: close\r\n\r\n"
+            "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{CONTROLLER_PORT}\r\nAuthorization: Bearer {controller_secret}\r\nConnection: close\r\n\r\n"
         )
     } else {
         format!(
-            "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{CONTROLLER_PORT}\r\nAuthorization: Bearer {CONTROLLER_SECRET}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{CONTROLLER_PORT}\r\nAuthorization: Bearer {controller_secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         )
     };

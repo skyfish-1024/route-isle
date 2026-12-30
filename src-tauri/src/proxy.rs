@@ -1,20 +1,24 @@
 use crate::{
     config::{build_mihomo_config, controller_request, is_tcp_reachable},
+    logger::log_app,
     models::{
-        data_dir, load_rules_from_disk, now_millis, resolve_core_path, resolve_geoip_path,
-        save_rules_to_disk, split_domains, RulesPayload, CONTROLLER_PORT, PROXY_PORT,
+        atomic_write, data_dir, generate_controller_secret, load_rules_from_disk, now_millis,
+        resolve_core_path, resolve_geoip_path, save_rules_to_disk, split_domains, ControllerInfo,
+        RulesPayload, CONTROLLER_PORT, CONTROLLER_SECRET, PROXY_PORT,
     },
     sysproxy::{enable_system_proxy, restore_system_proxy},
+    window::{emit_capsule_visibility, reconcile_windows_for_display},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     fs,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -36,6 +40,7 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+    fn GetExitCodeProcess(process_handle: isize, lp_exit_code: *mut u32) -> i32;
     fn TerminateProcess(process_handle: isize, exit_code: u32) -> i32;
     fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
     fn CloseHandle(handle: isize) -> i32;
@@ -311,6 +316,8 @@ pub fn spawn_wake_listener(app: AppHandle) {
             }
             if let Some(capsule) = app.get_webview_window("main") {
                 let _ = capsule.show();
+                reconcile_windows_for_display(&app, None, false);
+                emit_capsule_visibility(&app, true);
                 let _ = capsule.set_focus();
             }
         }
@@ -340,10 +347,94 @@ pub struct ProxySession {
     pub config_path: PathBuf,
 }
 
-#[derive(Default)]
 pub struct ProxyManager {
     pub session: Mutex<Option<ProxySession>>,
     pub op_lock: Mutex<()>,
+    pub controller_secret: Mutex<String>,
+}
+
+impl Default for ProxyManager {
+    fn default() -> Self {
+        Self {
+            session: Mutex::new(None),
+            op_lock: Mutex::new(()),
+            controller_secret: Mutex::new(generate_controller_secret()),
+        }
+    }
+}
+
+fn current_controller_secret(state: &ProxyManager) -> String {
+    state.controller_secret.lock().expect("secret lock").clone()
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    unsafe {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle == 0 {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        let _ = CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+pub fn cleanup_stale_run_dirs(app: AppHandle) {
+    if is_ui_preview_mode() {
+        return;
+    }
+    thread::spawn(move || {
+        let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        let now = SystemTime::now();
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("routeisle-") || name == "routeisle-ui-preview-webview2" {
+                continue;
+            }
+            // Skip freshly created directories to avoid racing with an active startup.
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    if now.duration_since(modified).unwrap_or_default() < Duration::from_secs(10) {
+                        continue;
+                    }
+                }
+            }
+            if let Ok(raw_pid) = fs::read_to_string(path.join("core.pid")) {
+                if let Ok(pid) = raw_pid.trim().parse::<u32>() {
+                    if is_pid_alive(pid) {
+                        continue;
+                    }
+                }
+            }
+            if fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            log_app(&app, "INFO", &format!("已清理 {removed} 个残留内核临时目录"));
+        }
+    });
 }
 
 fn terminate_pid(pid: u32) {
@@ -386,6 +477,7 @@ fn stop_proxy_locked(app: &AppHandle, state: &ProxyManager) {
             }
         }
         let _ = fs::remove_dir_all(&session.run_dir);
+        log_app(app, "INFO", "代理内核已停止");
     }
 }
 
@@ -448,6 +540,20 @@ pub fn ensure_or_adopt_session(state: &ProxyManager, rules: &RulesPayload) -> bo
     let _ = fs::create_dir_all(&run_dir);
     let config_path = run_dir.join("config.json");
     let stop_flag = run_dir.join("stop.flag");
+    if let Ok(raw_cfg) = fs::read_to_string(&config_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw_cfg) {
+            let adopted_secret = val
+                .get("secret")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            *state.controller_secret.lock().expect("secret lock") = adopted_secret;
+        } else {
+            *state.controller_secret.lock().expect("secret lock") = CONTROLLER_SECRET.into();
+        }
+    } else {
+        *state.controller_secret.lock().expect("secret lock") = CONTROLLER_SECRET.into();
+    }
 
     let mut guard = state.session.lock().expect("proxy lock");
     *guard = Some(ProxySession {
@@ -525,6 +631,7 @@ fn load_rules_sync(app: &AppHandle, state: &ProxyManager) -> RulesPayload {
     let _op = state.op_lock.lock().expect("proxy op lock");
     let mut payload = load_rules_from_disk(app);
     payload.running = ensure_or_adopt_session(state, &payload);
+    payload.controller.secret = current_controller_secret(state);
     payload.auto_start = PENDING_AUTO_START.swap(false, Ordering::SeqCst);
     if !payload.running && !payload.auto_start {
         let _ = restore_system_proxy(app);
@@ -587,12 +694,19 @@ fn save_rules_sync(
             } else {
                 restore_system_proxy(app)?;
             }
-            let config = build_mihomo_config(&rules)?;
+            let secret = current_controller_secret(state);
+            let config = build_mihomo_config(&rules, &secret)?;
             let cfg_text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-            fs::write(&config_path, cfg_text).map_err(|e| format!("写入运行配置失败：{e}"))?;
+            atomic_write(&config_path, cfg_text.as_bytes())
+                .map_err(|e| format!("写入运行配置失败：{e}"))?;
             let reload_body = json!({ "path": config_path.to_string_lossy() }).to_string();
-            controller_request("PUT", "/configs?force=true", Some(&reload_body))
-                .map_err(|e| format!("热重载配置失败：{e}"))?;
+            controller_request("PUT", "/configs?force=true", &secret, Some(&reload_body)).map_err(
+                |e| {
+                    log_app(app, "ERROR", &format!("热重载配置失败：{e}"));
+                    format!("热重载配置失败：{e}")
+                },
+            )?;
+            log_app(app, "INFO", "已完成运行中规则热重载");
         }
     }
 
@@ -641,7 +755,8 @@ fn start_proxy_locked(
     if rules.cn_fallback != rules.fallback && geoip_path.is_none() {
         return Err("未找到 Country.mmdb GeoIP 数据库文件".into());
     }
-    let config = build_mihomo_config(&rules)?;
+    let secret = current_controller_secret(state);
+    let config = build_mihomo_config(&rules, &secret)?;
 
     let run_dir = std::env::temp_dir().join(format!("routeisle-{}", now_millis()));
     fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
@@ -652,7 +767,7 @@ fn start_proxy_locked(
     let config_path = run_dir.join("config.json");
     let stop_flag = run_dir.join("stop.flag");
     let config_str = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    fs::write(&config_path, config_str).map_err(|e| e.to_string())?;
+    atomic_write(&config_path, config_str.as_bytes())?;
 
     let mut test_cmd = Command::new(&core_path);
     test_cmd
@@ -669,7 +784,14 @@ fn start_proxy_locked(
     if !test_out.status.success() {
         let _ = fs::remove_dir_all(&run_dir);
         let msg = String::from_utf8_lossy(&test_out.stdout);
-        return Err(format!("内核配置校验失败：{msg}"));
+        let err_msg = String::from_utf8_lossy(&test_out.stderr);
+        let detail = if !err_msg.trim().is_empty() {
+            err_msg.trim()
+        } else {
+            msg.trim()
+        };
+        log_app(app, "ERROR", &format!("内核配置校验失败：{detail}"));
+        return Err(format!("内核配置校验失败：{detail}"));
     }
 
     let mut child_cmd = Command::new(&core_path);
@@ -679,21 +801,56 @@ fn start_proxy_locked(
         .arg("-f")
         .arg(&config_path)
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     child_cmd.creation_flags(CREATE_NO_WINDOW);
-    let mut child = child_cmd
-        .spawn()
-        .map_err(|e| format!("启动内核失败：{e}"))?;
+    let mut child = child_cmd.spawn().map_err(|e| {
+        log_app(app, "ERROR", &format!("启动内核进程失败：{e}"));
+        format!("启动内核失败：{e}")
+    })?;
+    let recent_stderr: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut stderr_thread = child.stderr.take().map(|stderr| {
+        let app_clone = app.clone();
+        let buf_clone = Arc::clone(&recent_stderr);
+        thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                log_app(&app_clone, "CORE", trimmed);
+                if let Ok(mut buf) = buf_clone.lock() {
+                    buf.push(trimmed.to_string());
+                    if buf.len() > 8 {
+                        let drop_n = buf.len() - 8;
+                        buf.drain(..drop_n);
+                    }
+                }
+            }
+        })
+    });
     let _ = fs::write(run_dir.join("core.pid"), child.id().to_string());
 
     let mut ready = false;
     for _ in 0..85 {
         if let Ok(Some(status)) = child.try_wait() {
+            if let Some(handle) = stderr_thread.take() {
+                let _ = handle.join();
+            }
             let _ = fs::remove_dir_all(&run_dir);
-            return Err(format!(
-                "内核进程异常退出（{status}），请检查端口 {PROXY_PORT} 是否被占用"
-            ));
+            let tail = recent_stderr
+                .lock()
+                .ok()
+                .and_then(|lines| lines.last().cloned())
+                .unwrap_or_default();
+            let detail = if tail.is_empty() {
+                format!("内核进程异常退出（{status}），请检查端口 {PROXY_PORT} 是否被占用")
+            } else {
+                format!("内核进程异常退出（{status}）：{tail}")
+            };
+            log_app(app, "ERROR", &detail);
+            return Err(detail);
         }
         if is_tcp_reachable("127.0.0.1", PROXY_PORT, 50)
             && is_tcp_reachable("127.0.0.1", CONTROLLER_PORT, 50)
@@ -707,7 +864,9 @@ fn start_proxy_locked(
         let _ = child.kill();
         let _ = child.wait();
         let _ = fs::remove_dir_all(&run_dir);
-        return Err(format!("等待本地代理端口 {PROXY_PORT} 就绪超时"));
+        let msg = format!("等待本地代理端口 {PROXY_PORT} 就绪超时");
+        log_app(app, "ERROR", &msg);
+        return Err(msg);
     }
 
     if rules.system_proxy_enabled {
@@ -716,11 +875,21 @@ fn start_proxy_locked(
             let _ = child.kill();
             let _ = child.wait();
             let _ = fs::remove_dir_all(&run_dir);
+            log_app(app, "ERROR", &format!("接管系统代理失败：{err}"));
             return Err(format!("接管系统代理失败：{err}"));
         }
     } else {
         let _ = restore_system_proxy(app);
     }
+
+    log_app(
+        app,
+        "INFO",
+        &format!(
+            "代理内核已启动（sysproxy={}, tun={}）",
+            rules.system_proxy_enabled, rules.tun_enabled
+        ),
+    );
 
     let mut guard = state.session.lock().expect("proxy lock");
     *guard = Some(ProxySession {
@@ -735,13 +904,18 @@ fn start_proxy_locked(
 }
 
 #[tauri::command]
-pub async fn start_proxy(app: AppHandle, rules: RulesPayload) -> Result<(), String> {
+pub async fn start_proxy(app: AppHandle, rules: RulesPayload) -> Result<ControllerInfo, String> {
     if is_ui_preview_mode() {
         return Err("当前为隔离预览模式，已禁用代理启停，不影响正在运行的正式代理".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ProxyManager>();
-        start_proxy_sync(&app, rules, &state)
+        start_proxy_sync(&app, rules, &state)?;
+        Ok(ControllerInfo {
+            host: "127.0.0.1".into(),
+            port: CONTROLLER_PORT,
+            secret: current_controller_secret(&state),
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -887,6 +1061,7 @@ pub async fn refresh_geoip_db(app: AppHandle) -> Result<GeoIpStatus, String> {
         });
         if let Err(err) = download_res {
             let _ = fs::remove_file(&tmp);
+            log_app(&app, "ERROR", &format!("刷新 GeoIP 数据库失败：{err}"));
             return Err(format!("刷新 GeoIP 数据库失败：{err}"));
         }
 

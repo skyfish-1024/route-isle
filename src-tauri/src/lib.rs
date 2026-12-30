@@ -8,6 +8,7 @@ pub mod window;
 
 use logger::{
     append_connection_logs, append_session_log, clear_logs, get_log_stats, load_session_logs,
+    open_logs_dir,
 };
 
 use proxy::{
@@ -45,6 +46,7 @@ pub fn run() {
         .setup(|app| {
             tray::create_tray(app.handle())?;
             proxy::spawn_wake_listener(app.handle().clone());
+            proxy::cleanup_stale_run_dirs(app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {
                 if let Some(monitor) = window.primary_monitor()? {
                     let scale = monitor.scale_factor();
@@ -149,6 +151,7 @@ pub fn run() {
             load_session_logs,
             get_log_stats,
             clear_logs,
+            open_logs_dir,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Split Proxy Island");

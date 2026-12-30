@@ -1,4 +1,4 @@
-use crate::models::{data_dir, PROXY_PORT};
+use crate::models::{atomic_write, data_dir, PROXY_PORT};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 use sysproxy::Sysproxy;
@@ -80,7 +80,7 @@ pub fn enable_system_proxy(app: &AppHandle, extra_bypass: &[String]) -> Result<(
             },
         };
         if let Ok(raw) = serde_json::to_string_pretty(&backup) {
-            let _ = fs::write(&backup_path, raw);
+            let _ = atomic_write(&backup_path, raw.as_bytes());
         }
     }
 

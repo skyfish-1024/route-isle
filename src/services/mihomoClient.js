@@ -27,8 +27,10 @@ export function subscribeMihomoTraffic({
   let logsWs = null
   let connsWs = null
   let trafficWs = null
-  let reconnectTimers = []
+  const reconnectTimers = new Set()
   let consecutiveFailures = 0
+  let logsBackoffMs = 600
+  let trafficBackoffMs = 600
 
   let seeded = false
   let rawPrevUploadTotal = 0
@@ -36,7 +38,9 @@ export function subscribeMihomoTraffic({
   let prevConnBytes = new Map()
   let lastRoute = null
   let nextLogId = 1
-  let pendingLogBatch = []
+  const LOG_DEDUP_WINDOW_MS = 5000
+  const recentUiLogs = new Map()
+  const pendingDiskLogs = new Map()
   let logFlushTimer = null
   let latestWsRate = { up: 0, down: 0 }
 
@@ -45,10 +49,19 @@ export function subscribeMihomoTraffic({
       clearTimeout(logFlushTimer)
       logFlushTimer = null
     }
-    if (!pendingLogBatch.length) return
-    const batch = pendingLogBatch
-    pendingLogBatch = []
+    if (!pendingDiskLogs.size) return
+    const batch = Array.from(pendingDiskLogs.values())
+    pendingDiskLogs.clear()
     onLogsBatch?.(batch)
+  }
+
+  function pruneRecentUiLogs(now) {
+    if (recentUiLogs.size <= 180) return
+    for (const [key, item] of recentUiLogs) {
+      if (now - item.timestamp > LOG_DEDUP_WINDOW_MS) {
+        recentUiLogs.delete(key)
+      }
+    }
   }
   let cachedLookup = buildRouteLookup(rules)
   const stopRulesWatch = watch(
@@ -199,14 +212,20 @@ export function subscribeMihomoTraffic({
 
   function scheduleReconnect(fn, delay = 500) {
     if (stopped) return
-    const timer = setTimeout(fn, delay)
-    reconnectTimers.push(timer)
+    const timer = setTimeout(() => {
+      reconnectTimers.delete(timer)
+      if (!stopped) fn()
+    }, delay)
+    reconnectTimers.add(timer)
   }
 
   function connectLogs() {
     if (stopped) return
     try {
       logsWs = new WebSocket(`${baseWsUrl}/logs?level=info&${tokenParam}`)
+      logsWs.onopen = () => {
+        logsBackoffMs = 600
+      }
       logsWs.onmessage = (event) => {
         try {
           const item = JSON.parse(event.data)
@@ -221,43 +240,71 @@ export function subscribeMihomoTraffic({
               exitName: entry.exit,
             }
           }
-          const logItem = {
-            id: nextLogId++,
-            timestamp: entry.timestamp,
-            host: entry.host,
-            rule: entry.rule,
-            exit: entry.exit,
-            failed: entry.failed,
-            reason: entry.reason,
+          const dedupKey = `${entry.host}\0${entry.rule}\0${entry.exit}\0${entry.failed ? 1 : 0}\0${entry.reason}`
+          const uiList = trafficRef.value.logs
+          const existingUi = recentUiLogs.get(dedupKey)
+          if (
+            existingUi &&
+            entry.timestamp - existingUi.timestamp <= LOG_DEDUP_WINDOW_MS &&
+            uiList.includes(existingUi)
+          ) {
+            existingUi.count = (existingUi.count || 1) + 1
+            existingUi.timestamp = entry.timestamp
+          } else {
+            const logItem = {
+              id: nextLogId++,
+              timestamp: entry.timestamp,
+              host: entry.host,
+              rule: entry.rule,
+              exit: entry.exit,
+              failed: entry.failed,
+              reason: entry.reason,
+              count: 1,
+            }
+            uiList.push(logItem)
+            recentUiLogs.set(dedupKey, uiList[uiList.length - 1])
+            if (uiList.length > 120) {
+              uiList.splice(0, uiList.length - 120)
+            }
+            pruneRecentUiLogs(entry.timestamp)
           }
-          trafficRef.value.logs.push(logItem)
+
           if (onLogsBatch) {
-            pendingLogBatch.push({
-              timestamp: logItem.timestamp,
-              host: logItem.host,
-              rule: logItem.rule,
-              exit: logItem.exit,
-              failed: logItem.failed,
-              reason: logItem.reason,
-            })
-            if (pendingLogBatch.length >= 20) {
+            const existingDisk = pendingDiskLogs.get(dedupKey)
+            if (existingDisk && entry.timestamp - existingDisk.timestamp <= LOG_DEDUP_WINDOW_MS) {
+              existingDisk.count += 1
+              existingDisk.timestamp = entry.timestamp
+            } else {
+              pendingDiskLogs.set(dedupKey, {
+                timestamp: entry.timestamp,
+                host: entry.host,
+                rule: entry.rule,
+                exit: entry.exit,
+                failed: entry.failed,
+                reason: entry.reason,
+                count: 1,
+              })
+            }
+            if (pendingDiskLogs.size >= 25) {
               flushLogBatch()
             } else if (!logFlushTimer) {
-              logFlushTimer = setTimeout(flushLogBatch, 1500)
+              logFlushTimer = setTimeout(flushLogBatch, 2500)
             }
-          }
-          if (trafficRef.value.logs.length > 120) {
-            trafficRef.value.logs.splice(0, trafficRef.value.logs.length - 120)
           }
         } catch {
           // ignore malformed log frame
         }
       }
       logsWs.onclose = () => {
-        if (!stopped) scheduleReconnect(connectLogs, 600)
+        if (stopped) return
+        const delay = logsBackoffMs
+        logsBackoffMs = Math.min(5000, Math.round(logsBackoffMs * 1.8))
+        scheduleReconnect(connectLogs, delay)
       }
     } catch {
-      scheduleReconnect(connectLogs, 600)
+      const delay = logsBackoffMs
+      logsBackoffMs = Math.min(5000, Math.round(logsBackoffMs * 1.8))
+      scheduleReconnect(connectLogs, delay)
     }
   }
 
@@ -265,6 +312,9 @@ export function subscribeMihomoTraffic({
     if (stopped) return
     try {
       trafficWs = new WebSocket(`${baseWsUrl}/traffic?${tokenParam}`)
+      trafficWs.onopen = () => {
+        trafficBackoffMs = 600
+      }
       trafficWs.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data)
@@ -277,10 +327,15 @@ export function subscribeMihomoTraffic({
         }
       }
       trafficWs.onclose = () => {
-        if (!stopped) scheduleReconnect(connectTraffic, 600)
+        if (stopped) return
+        const delay = trafficBackoffMs
+        trafficBackoffMs = Math.min(5000, Math.round(trafficBackoffMs * 1.8))
+        scheduleReconnect(connectTraffic, delay)
       }
     } catch {
-      scheduleReconnect(connectTraffic, 600)
+      const delay = trafficBackoffMs
+      trafficBackoffMs = Math.min(5000, Math.round(trafficBackoffMs * 1.8))
+      scheduleReconnect(connectTraffic, delay)
     }
   }
 
@@ -326,9 +381,10 @@ export function subscribeMihomoTraffic({
   return () => {
     stopped = true
     flushLogBatch()
+    recentUiLogs.clear()
     stopRulesWatch()
     for (const timer of reconnectTimers) clearTimeout(timer)
-    reconnectTimers = []
+    reconnectTimers.clear()
     for (const ws of [logsWs, trafficWs, connsWs]) {
       if (ws) {
         ws.onclose = null

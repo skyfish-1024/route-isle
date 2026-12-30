@@ -1,6 +1,6 @@
 <script setup>
 import { invoke } from '@tauri-apps/api/core'
-import { ArrowDown, ArrowUp, Monitor, Moon, Pencil, Plus, RefreshCw, Sun, Trash2 } from '@lucide/vue'
+import { ArrowDown, ArrowUp, FolderOpen, Monitor, Moon, Pencil, Plus, RefreshCw, Sun, Trash2 } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import { DialogClose, DialogContent, DialogDescription, DialogOverlay, DialogPortal, DialogRoot, DialogTitle, SwitchRoot, SwitchThumb, TabsContent, TabsList, TabsRoot, TabsTrigger } from 'reka-ui'
 import DeleteConfirm from './DeleteConfirm.vue'
@@ -99,6 +99,14 @@ async function refreshGeoip() {
     geoipNote.value = String(err || '刷新失败')
   } finally {
     geoipBusy.value = false
+  }
+}
+async function openLogsDir() {
+  if (!desktop) return
+  try {
+    await invoke('open_logs_dir')
+  } catch (err) {
+    logsNote.value = String(err || '无法打开日志目录')
   }
 }
 async function clearLogsNow() {
@@ -559,10 +567,16 @@ function removeUpstream(id) {
               <strong>运行日志</strong>
               <small>{{ logsNote || `${logStats.fileCount} 个文件 · ${formatBytes(logStats.totalBytes)}` }}</small>
             </div>
-            <button type="button" class="setting-btn danger" :disabled="logsBusy || !desktop || logStats.fileCount === 0" @click="clearLogsNow">
-              <Trash2 :size="13" aria-hidden="true" />
-              <span>{{ logsBusy ? '清理中' : '清理日志' }}</span>
-            </button>
+            <div class="setting-btn-group">
+              <button type="button" class="setting-btn" :disabled="!desktop" @click="openLogsDir">
+                <FolderOpen :size="13" aria-hidden="true" />
+                <span>打开目录</span>
+              </button>
+              <button type="button" class="setting-btn danger" :disabled="logsBusy || !desktop || logStats.fileCount === 0" @click="clearLogsNow">
+                <Trash2 :size="13" aria-hidden="true" />
+                <span>{{ logsBusy ? '清理中' : '清理日志' }}</span>
+              </button>
+            </div>
           </div>
         </div>
       </TabsContent>
@@ -883,6 +897,7 @@ footer { border-top: 1px solid var(--edge); padding-top: 12px; }
 .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .setting-row .group-summary { display: grid; gap: 2px; }
 .setting-row :deep(.picker) { width: 132px; flex: none; }
+.setting-btn-group { display: flex; align-items: center; gap: 6px; flex: none; }
 .setting-btn { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px; border: 0; border-radius: 7px; background: var(--hover); color: var(--foreground); font-size: 11px; flex: none; }
 .setting-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 16%, var(--hover)); color: var(--accent); }
 .setting-btn.danger:hover:not(:disabled) { background: color-mix(in srgb, #ef4444 16%, var(--hover)); color: #ef4444; }

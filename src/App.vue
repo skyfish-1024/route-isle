@@ -315,7 +315,8 @@ if (isPanelWindow) {
     rulesLoaded = true
     if (shouldAutoStart) {
       try {
-        await invoke('start_proxy', { rules: serializeRules() })
+        const info = await invoke('start_proxy', { rules: serializeRules() })
+        if (info?.secret) controllerInfo = info
         running.value = true
       } catch (error) {
         console.error('Unable to resume proxy after elevation', error)
@@ -326,8 +327,23 @@ if (isPanelWindow) {
     rulesLoaded = true
   })
 
-  watch([running, () => traffic.value.uploadRate, () => traffic.value.downloadRate, theme],
-    ([isRunning, uploadRate, downloadRate, currentTheme]) => {
+  const capsuleVisible = ref(true)
+  let unlistenCapsuleVisibility
+  let panelUnmounted = false
+  listen('capsule-visibility', ({ payload }) => {
+    capsuleVisible.value = Boolean(payload)
+  }).then((unlisten) => {
+    if (panelUnmounted) unlisten()
+    else unlistenCapsuleVisibility = unlisten
+  }).catch(() => {})
+  onBeforeUnmount(() => {
+    panelUnmounted = true
+    unlistenCapsuleVisibility?.()
+  })
+
+  watch([running, () => traffic.value.uploadRate, () => traffic.value.downloadRate, theme, capsuleVisible],
+    ([isRunning, uploadRate, downloadRate, currentTheme, isCapsuleVisible]) => {
+      if (!isCapsuleVisible) return
       invoke('sync_capsule_state', {
         running: isRunning,
         uploadRate: Number(uploadRate) || 0,
@@ -412,7 +428,8 @@ async function toggleRunning() {
       await invoke('stop_proxy')
       running.value = false
     } else {
-      await invoke('start_proxy', { rules: serializeRules() })
+      const info = await invoke('start_proxy', { rules: serializeRules() })
+      if (info?.secret) controllerInfo = info
       running.value = true
     }
   } catch (error) {
@@ -423,31 +440,44 @@ async function toggleRunning() {
   }
 }
 
+function persistCurrentSession(finalize = false) {
+  if (!startedAt) return
+  const hasTraffic = (traffic.value.upload || 0) + (traffic.value.download || 0) > 0
+  if (!hasTraffic && !traffic.value.logs.length) return
+  const endedAt = Date.now()
+  const sessionEntry = {
+    startedAt,
+    endedAt,
+    upload: traffic.value.upload,
+    download: traffic.value.download,
+    byExit: traffic.value.byExit,
+    byRule: traffic.value.byRule,
+    byPair: traffic.value.byPair,
+  }
+  if (finalize) {
+    const rest = sessions.value.filter(item => item?.startedAt !== startedAt)
+    sessions.value = [{
+      ...sessionEntry,
+      logs: [...traffic.value.logs],
+    }, ...rest].slice(0, 30)
+    try {
+      localStorage.setItem(historyKey, JSON.stringify(sessions.value))
+    } catch {
+      // History remains available in memory when storage is unavailable.
+    }
+  }
+  if (desktop) {
+    invoke('append_session_log', { session: sessionEntry }).catch(() => {})
+  }
+}
+
 watch(running, (active, _, onCleanup) => {
   if (isCapsuleWindow) return
   if (!active) {
     traffic.value.uploadRate = 0
     traffic.value.downloadRate = 0
-    if (traffic.value.logs.length) {
-      const endedAt = Date.now()
-      const sessionEntry = {
-        startedAt, endedAt,
-        upload: traffic.value.upload, download: traffic.value.download,
-        byExit: traffic.value.byExit, byRule: traffic.value.byRule, byPair: traffic.value.byPair,
-      }
-      sessions.value = [{
-        ...sessionEntry,
-        logs: [...traffic.value.logs],
-      }, ...sessions.value].slice(0, 30)
-      try {
-        localStorage.setItem(historyKey, JSON.stringify(sessions.value))
-      } catch {
-        // History remains available in memory when storage is unavailable.
-      }
-      if (desktop) {
-        invoke('append_session_log', { session: sessionEntry }).catch(() => {})
-      }
-    }
+    persistCurrentSession(true)
+    startedAt = undefined
     return
   }
   startedAt = Date.now()
@@ -468,11 +498,28 @@ watch(running, (active, _, onCleanup) => {
       running.value = false
     },
   })
-  onCleanup(unsubscribe)
+  let unloaded = false
+  const checkpointTimer = setInterval(() => persistCurrentSession(false), 60_000)
+  const handleUnload = () => {
+    if (unloaded) return
+    unloaded = true
+    persistCurrentSession(true)
+  }
+  window.addEventListener('beforeunload', handleUnload)
+  window.addEventListener('pagehide', handleUnload)
+  onCleanup(() => {
+    clearInterval(checkpointTimer)
+    window.removeEventListener('beforeunload', handleUnload)
+    window.removeEventListener('pagehide', handleUnload)
+    unsubscribe()
+  })
 })
 function onLogsCleared() {
   traffic.value.logs = []
   sessions.value = []
+  try {
+    localStorage.removeItem(historyKey)
+  } catch {}
 }
 </script>
 
