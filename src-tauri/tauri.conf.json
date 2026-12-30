@@ -1,6 +1,6 @@
 {
   "productName": "Split Proxy Island",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "local.splitproxy.island",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -47,6 +47,15 @@
     "resources": {
       "../ApexCore.exe": "ApexCore.exe",
       "../Country.mmdb": "Country.mmdb"
+    },
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "installerIcon": "icons/icon.ico"
+      },
+      "wix": {
+        "language": "zh-CN"
+      }
     }
   }
 }
